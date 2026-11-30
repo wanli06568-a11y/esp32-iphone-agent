@@ -5,6 +5,47 @@ Full changelog with board firmware and every channel: [manina.ai/docs/changelog]
 ## Unreleased (main)
 
 - Handsy CLI 0.1.5 on npm: `esp32agent` 0.1.6 and `dsh-esp32agent` 0.1.4 install the cli-v0.1.5 binaries (fixes #192, #194, #195).
+- Firmware 0.2.11 (not released yet). Release note: publish it with `min_app` set to the first app version that carries this change (`hardware/tools/fw_release.py --min-app`). App 1.0.13 and older never offer an update to a USB+BLE board, do not send its `ota on`, and treat its absolute pointer as before these fixes, so a board updated from them is stuck on this image until the app is updated.
+- Firmware: `hardware/flash.sh` builds the standard board's image with USB and Bluetooth HID in one (switched in Settings › Board › Input), on the same update channel: USB-only boards take it as their next update and stay in USB mode. It updates over Wi-Fi in both modes. `--usb-only` builds the USB-only image; `--ble-hid` and `--abs` are deprecated.
+- Firmware: a USB+BLE board reports its input in the compact status too, so the app shows its Input switch on a small Bluetooth MTU; `--crash-test` builds only, and only for images that take updates.
+- App: Settings › Board › Input is locked while a task or recording runs; a board in either mode is offered firmware updates once its firmware reports them (`ota`).
+- Firmware · App: the absolute mouse of `--abs` is a setting of the default image, in USB and Bluetooth mode alike: Settings › Board › Pointer (Absolute / Relative), or `ptrmode abs|rel`; switching restarts the board. Absolute is the default for a board that never chose: taps land where they are aimed with no calibration (AssistiveTouch on). A board that ran Bluetooth mode on earlier firmware keeps the relative mouse its phone paired with; after a switch in Bluetooth mode the board tells the phone, and if the pointer does not follow, forget the board in Settings › Bluetooth and pair it again.
+- App: a scroll with the Bluetooth absolute mouse rests with small still moves before the lift, so the list stops where the finger stops.
+- App: the absolute mouse's swipe up from the home bar starts with a move down into the bottom edge, as the relative mouse's does, and on an iPad rests a moment at the top before the lift; it now and then did nothing.
+- App: setup with the absolute mouse shows the AssistiveTouch steps and moves on once you see the pointer ("Yes, I see it") or a tap works, instead of at once: it counts as calibrated, so a new board went past the AssistiveTouch step with no pointer on screen.
+- App: when the absolute pointer is not seen twice in a row (you answer "No dot", or a run's tap changes nothing and the pointer isn't found), Home and the pointer check say so in one line with "Use Relative Pointer": one tap switches the board (`ptrmode rel`) and calibrates. It never switches without that tap.
+- App: with the absolute mouse the Pointer chip turns green and Check-up says "Seen on screen" once you answer "Yes, I see it" or a run's tap changes the screen (it never calibrates, so it stayed yellow and "Couldn't tell"); "Yes" no longer starts a calibration.
+- App: with the absolute mouse a tap no longer wiggles the pointer to find where it landed, the touch check doesn't look for it, and no landing starts a calibration (with a relative calibration still on file it did, with moves sized for the other mouse).
+- Firmware: the name from `flash.sh --name` is kept on the board, so it stays after a restart into an image built without one (an update to the release image, a rollback). Flashing over USB without `--name` goes back to "ESP32 Agent".
+- Firmware · App: the board reports its Bluetooth name in its status, and Settings › Board shows that name instead of the one iOS cached; after a reflash with another `--name` the app showed the old name.
+- App: the pointer calibration remembers whether it was made over USB or Bluetooth; after the board switches, it is redone before the next run (a USB calibration moved the Bluetooth pointer only ~85% of the way); a calibration saved before this version fits either link, so Bluetooth boards keep theirs.
+- App: when Screen Mirroring stalls before a run starts, the pointer no longer moves to the corner and back every half minute while waiting; the island says "Mirror Again".
+
+## App 1.0.13 · firmware 0.2.10 (TestFlight)
+
+**Shortcuts can run your saved intents, and you can see for yourself that the board's pointer reaches the phone.**
+
+- Shortcuts: two new actions. "Run Intent and Get Result" runs a saved intent and passes the answer, the status (done / failed / needs you / stopped / still running / not started) and the run ID to the next action; inputs fill the intent's blanks line by line. A long run returns "still running" first; "Get Run Result" with "Wait until it ends" waits for it. A question during the run returns "needs you" at once. Screen mirroring has to be on.
+- Can you see the pointer?: in setup and Settings › Board, Manina sits on a gray card and the board circles the pointer around it; answer "Yes, I see it" or "No dot", and a no gets the most likely cause and its fix.
+- Check-up (Settings › Check-up): board, firmware, power, Bluetooth mouse, screen mirroring, the pointer on screen and the AI model, one by one. Problems come first, each with one line and a fix button; what is fine folds into one line. "Send Report" sends the results and the app log. It runs by itself after a failed start or calibration, and the home screen says what to fix.
+- Settings › Notifications: run-finished notifications can be turned off, with sound off by default; questions during a run keep their sound.
+- Reminders while a run waits for your answer: again after 2, 10 and 30 minutes, also with the app in the background.
+- The Pointer chip turns green only when the pointer is actually seen on the phone's screen; chips are green or yellow only.
+- Pointer help leads with the likely cause: a USB board on a power bank or charger, iOS not connected to the Bluetooth mouse, the board paired with another device, each with steps and "Pair Again".
+- Calibration hints are a card with the cause first and buttons with icons.
+- AssistiveTouch: iOS 27 can report it off while it is on; the app no longer sends you to turn it on or holds a run on it.
+- Faster steps: the check before a tap takes about 0.3 s (was 1 s); a blinking cursor or a small area that keeps moving no longer slows the wait. Opening apps is faster: Home at full speed, one read per frame, faster Spotlight reads on English iPhones.
+- Free line: each task runs up to 60 minutes, shown under the Start button; a run waiting for you is reminded 10 minutes before the end, and one that ends while waiting says it paused, with Continue to go on.
+- A frozen picture asks you to restart screen mirroring at once (was after 5 minutes), and a give-up says the picture froze.
+- Missing notifications are explained: iOS hides them while screen mirroring is on (Settings › Notifications › Screen Sharing › Allow Notifications), and Sleep or other Focus modes hold them.
+- A new task removes the previous task's Live Activity from the Lock Screen at once.
+- A consent dialog that keeps coming back is stopped after the third time; dialogs asking to accept terms or permissions are left to you. A done whose answer says it could not go on counts as a fail.
+- Fixed: iOS 16 (iPhone 8) crash on the home screen when the help and run sections appeared or went away.
+- Fixed: Home-button iPhones over Bluetooth go Home through the AssistiveTouch menu; a swipe up opened Control Center before.
+- Fixed: Chinese iPhones open apps from Spotlight's Top Hit with Return; Settings rows and web suggestions are no longer tapped as apps. 9-key and full pinyin: uncommitted pinyin in Spotlight is committed before Return, and Spotlight still on screen no longer counts as the app opened.
+- Fixed: Chinese typed while the input source is English no longer leaves the pinyin letters in the field as typed; a stray character read among the keyboard's keys no longer passes for the Pinyin keyboard.
+- Fixed: the 123 / ABC labels of the keyboard after switching to Pinyin are no longer taken as typed digits; an app whose name ends with a system app's name no longer opens the system app; impossible calibration sizes are not used, and old ones are dropped at launch.
+- Firmware 0.2.10: long pointer moves no longer restart the board; new USB / Bluetooth identity "Manina AI board" by Manina AI (303A:841F), so the site's flasher tells a running board from one in download mode; only the iPhone running the app can be the board's Bluetooth keyboard target, so a Mac paired before no longer locks the app out.
 
 ## App 1.0.12 · firmware 0.2.9 (TestFlight)
 

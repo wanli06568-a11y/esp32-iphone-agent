@@ -105,18 +105,21 @@ extension AgentLoop {
         return CGPoint(x: x / 1000, y: y / 1000)
     }
 
-    /// TouchCheck after a round: true = the board's pointer is not reaching the iPhone (a fail step is recorded, the
-    /// check armed again for after the user's fix). One probe, only early in a run (TouchCheck.note).
+    /// TouchCheck after a round: true = the board's pointer is not reaching the iPhone (a fail step is recorded). One
+    /// probe, only early in a run (TouchCheck.note); after the user's Keep Going it does not stop this run again.
     /// `big`: the round changed the screen a lot.
     func touchless(big: Bool) async throws -> Bool {
-        guard let last = steps.last, touchCheck.note(last, big: big) == .probe else { return false }
+        guard let last = steps.last else { return false }
+        let worked = touchCheck.works
+        defer { if !worked && touchCheck.works { onPointerWorks?() } }
+        guard touchCheck.note(last, big: big) == .probe else { return false }
         try await gate?()
         let seen = await phone?.pointerSeen(near: pointerAt)
         DebugLog.write("touch check: \(TouchCheck.rounds) pointer rounds changed nothing; the probe "
                        + (seen.map { $0 ? "found the pointer" : "did not find the pointer" } ?? "could not tell"))
+        if seen != true { onPointerUnproven?() }
         guard touchCheck.probed(seen) else { return false }
         record(nil, ["action": .str("fail"), "reason": .str(TouchCheck.reason)])
-        touchCheck.rearm()
         return true
     }
 

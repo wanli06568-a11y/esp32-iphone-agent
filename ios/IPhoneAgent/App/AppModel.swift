@@ -128,6 +128,7 @@ import UIKit
     @Published var mockMirroring = false
     var moodReset: Task<Void, Never>?
     var helpWait: CheckedContinuation<AgentLoop.HelpChoice, Never>?
+    var helpSince: Date?  // when the run began to wait for the user (HelpPanel: the mirroring hint after a minute)
     /// Set by a shortcut's Unattended parameter for the run that is about to start.
     var launchUnattended = false
     /// Set when protected data becomes unavailable. A passcode is never typed; the run waits.
@@ -141,6 +142,7 @@ import UIKit
     var videoSink: AnyCancellable?
     var videoDir: URL?
     private(set) lazy var calibrator = AutoCalibrator(app: self)
+    private(set) lazy var healthCheck = HealthCheck(app: self)  // Check Up
     let probe = TouchProbe()
     private var lastStatus = ""
     private var lastBoardBoot = 0.0
@@ -280,8 +282,13 @@ import UIKit
             self?.statusRefreshError = nil
             let started = s.ap == "streaming" && self?.feed.mirroring == false
             self?.feed.mirroring = s.ap == "streaming"
-            self?.pointer.absolute = s.abs == 1
+            self?.pointer.absolute = s.absolutePointer
             self?.pointer.swipeHome = s.isWirelessHID
+            if let pointer = self?.pointer, pointer.boardInput != s.hidTransport {  // once per change: it is @Published
+                pointer.boardInput = s.hidTransport
+                DebugLog.write("pointer: input over \(s.hidTransport), calibrated over \(pointer.calibratedOver ?? "usb")"
+                               + (pointer.calibrated || pointer.absolute ? "" : ": calibrate again"))
+            }
             let frozen = s.fz == 1
             if frozen != self?.feed.frozen {
                 if frozen, self?.agent.running == true { self?.videoHealth.frozen += 1 }
@@ -322,7 +329,7 @@ import UIKit
             prewarmStream()
         }
         board.onLinkDown = { [weak self] in
-            self?.pointer.boardPace = nil; self?.pointer.flickInOne = nil
+            self?.pointer.boardPace = nil; self?.pointer.flickInOne = nil; self?.pointer.boardInput = nil
             self?.pointer.absolute = false  // the board may come back with other firmware
             self?.pointer.swipeHome = false
             self?.wifiVideo.stop()  // the board stops streaming without BLE
@@ -348,6 +355,8 @@ import UIKit
         }
         agent.onFinish = { [weak self] in self?.agentFinished() }
         agent.onStep = { [weak self] in self?.stepped() }
+        agent.onPointerWorks = { [weak self] in self?.calibrator.pointerWorks("a tap changed the screen") }
+        agent.onPointerUnproven = { [weak self] in self?.calibrator.pointerNotSeen("a tap changed nothing, pointer not found") }
         agent.onDoing = { [weak self] d in self?.doing(d) }
         agent.onModelCall = { [weak self] call in self?.modelCalled(call) }
         agent.onHelp = { [weak self] reason in await self?.needsHelp(reason) ?? .stop }

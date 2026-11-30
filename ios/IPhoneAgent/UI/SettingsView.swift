@@ -23,6 +23,9 @@ struct SettingsView: View {
                             value: board.connected ? "\(board.name) · \(Firmware.version(of: board.status))" : String(localized: "Not connected"))
                     }
                     CalibrationRow(app: app, calibrator: app.calibrator, pointer: app.pointer)
+                    NavigationLink { HealthCheckView(check: app.healthCheck) } label: {
+                        SettingsLabel(title: "Check Up", symbol: "stethoscope", color: .teal)
+                    }
                     Button { UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) } label: {
                         HStack {
                             SettingsLabel(title: "Language", symbol: "globe", color: .indigo)
@@ -51,14 +54,10 @@ struct SettingsView: View {
                     }
                 }
                 Section {
-                    Button { UIApplication.shared.open(URL(string: UIApplication.openNotificationSettingsURLString)!) } label: {
-                        HStack {
-                            SettingsLabel(title: "Notifications", symbol: "bell.badge.fill", color: .red)
-                            Spacer()
-                            Image(systemName: "arrow.up.forward.app").foregroundStyle(.tertiary)
-                        }
+                    NavigationLink { NotificationSettingsView(settings: settings) } label: {
+                        row("Notifications", "bell.badge.fill", .red, value: settings.runEndNotifications
+                            ? (settings.runEndSound ? String(localized: "With Sound") : String(localized: "Silent")) : String(localized: "Off"))
                     }
-                    .tint(.primary)
                     NavigationLink { MemoryView(store: MemoryStore.shared) } label: {
                         row("Memory", "brain.head.profile", .teal, value: "\(MemoryStore.shared.entries.count)")
                     }
@@ -71,11 +70,20 @@ struct SettingsView: View {
                         }
                     }
                     .tint(.primary)
-                    Picker(selection: $askMode) {
-                        ForEach(AskMode.allCases) { Text($0.title).tag($0) }
+                    // a Picker row wraps its long choice under the label (2026-11-28): the row shows a short one
+                    Menu {
+                        Picker(selection: $askMode) {
+                            ForEach(AskMode.allCases) { Text($0.title).tag($0) }
+                        } label: { EmptyView() }
                     } label: {
-                        SettingsLabel(title: "Ask me first", symbol: "checkmark.shield.fill", color: .orange)
+                        HStack {
+                            SettingsLabel(title: "Ask me first", symbol: "checkmark.shield.fill", color: .orange)
+                            Spacer()
+                            Text(askMode.short).foregroundStyle(.secondary).lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                        }
                     }
+                    .tint(.primary)
                 } header: {
                     Text("Runs")
                 } footer: {
@@ -278,17 +286,33 @@ extension BoardSettingsView {
                 Text("USB").tag("usb")
                 Text("Bluetooth").tag("ble")
             }
-            .disabled(inputSwitch != nil || !board.connected)
-            if inputSwitch != nil {
+            .disabled(switching || !board.connected || app.firmware.taskRunning)
+            if board.status?.pointerSwitchable == true, let ptr = board.status?.ptr {
+                // One setting for both inputs (docs/hid-mode-switch.md)
+                Picker("Pointer", selection: Binding(get: { pointerSwitch ?? ptr }, set: { if $0 != ptr { pointerAsk = $0 } })) {
+                    Text("Absolute").tag("abs")  // the board's default
+                    Text("Relative").tag("rel")
+                }
+                .disabled(switching || !board.connected || app.firmware.taskRunning || app.calibrator.busy)
+            }
+            if switching {
                 HStack { Text("Restarting the board…"); Spacer(); ProgressView() }
+            } else if app.firmware.taskRunning {
+                // Switching restarts the board: the run would lose its mouse and screen half-way.
+                Text("Wait until the task or recording ends.").font(.footnote).foregroundStyle(.secondary)
             }
             if let inputError { Text(inputError).font(.footnote).foregroundStyle(.red) }
         } header: {
             Text("Input")
         } footer: {
-            Text(mode == "ble"
-                 ? "The board is a Bluetooth mouse and keyboard: pair it once in Settings › Accessibility › Touch › AssistiveTouch › Devices › Bluetooth Devices. Its USB-C port only powers it."
-                 : "The board is this \(DeviceKind.name)'s USB mouse and keyboard: plug it into its USB-C port.")
+            VStack(alignment: .leading, spacing: Space.s) {
+                Text(mode == "ble"
+                     ? "The board is a Bluetooth mouse and keyboard: pair it once in Settings › Accessibility › Touch › AssistiveTouch › Devices › Bluetooth Devices. Its USB-C port only powers it."
+                     : "The board is this \(DeviceKind.name)'s USB mouse and keyboard: plug it into its USB-C port.")
+                if board.status?.pointerSwitchable == true {
+                    Text("Absolute: taps land where they are aimed, with no calibration. Relative: the pointer is calibrated and aimed. Both need AssistiveTouch on.")
+                }
+            }
         }
         .confirmationDialog(inputAsk == "ble" ? "Use Bluetooth for the mouse?" : "Use USB for the mouse?",
                             isPresented: Binding(get: { inputAsk != nil }, set: { if !$0 { inputAsk = nil } }),
@@ -298,13 +322,51 @@ extension BoardSettingsView {
         } message: {
             Text("The board restarts and reconnects in a few seconds. Start Screen Mirroring again afterwards.")
         }
+        .confirmationDialog(pointerAsk == "abs" ? "Use the absolute pointer?" : "Use the relative pointer?",
+                            isPresented: Binding(get: { pointerAsk != nil }, set: { if !$0 { pointerAsk = nil } }),
+                            titleVisibility: .visible) {
+            Button("Switch") { if let target = pointerAsk { switchPointer(to: target) } }
+            Button("Cancel", role: .cancel) { pointerAsk = nil }
+        } message: {
+            // Bluetooth: iOS keeps the mouse it read when it paired; the board tells it of the new one, which may
+            // not be enough (docs/hid-mode-switch.md)
+            Text(mode == "ble"
+                 ? "The board restarts and reconnects in a few seconds. Start Screen Mirroring again afterwards. If the pointer does not follow, forget the board in Settings › Bluetooth and pair it again."
+                 : "The board restarts and reconnects in a few seconds. Start Screen Mirroring again afterwards.")
+        }
         .onValueChange(of: board.status?.hidm) { _, now in
             if let target = inputSwitch, now == target { inputSwitch = nil }
+        }
+        .onValueChange(of: board.status?.ptr) { _, now in
+            if let target = pointerSwitch, now == target { pointerSwitch = nil }
+        }
+    }
+
+    /// The input or the pointer is being switched: the board restarts, both pickers wait.
+    private var switching: Bool { inputSwitch != nil || pointerSwitch != nil }
+
+    /// `ptrmode abs|rel`: only one of the two mice can be in the board's USB descriptor, so it restarts into it.
+    private func switchPointer(to target: String) {
+        pointerAsk = nil
+        guard !app.firmware.taskRunning else { return }  // started while the dialog was open
+        inputError = nil
+        pointerSwitch = target
+        Task {
+            do {
+                DebugLog.write("board pointer: switching to \(target)")
+                _ = try await board.commands.send("ptrmode \(target)")
+                try? await Task.sleep(nanoseconds: 45_000_000_000)  // restarts in ~5 s; give up waiting after 45
+                if pointerSwitch == target { pointerSwitch = nil }
+            } catch {
+                pointerSwitch = nil
+                inputError = String(localized: "The board did not switch: \(error.localizedDescription)")
+            }
         }
     }
 
     private func switchInput(to target: String) {
         inputAsk = nil
+        guard !app.firmware.taskRunning else { return }  // started while the dialog was open
         inputError = nil
         inputSwitch = target
         bluetoothSteps = target == "ble"
@@ -361,6 +423,8 @@ struct BoardSettingsView: View {
     @State private var inputAsk: String?       // usb | ble, waiting for the confirmation
     @State private var inputSwitch: String?    // usb | ble, sent; the board restarts into it
     @State private var inputError: String?
+    @State private var pointerAsk: String?     // rel | abs, waiting for the confirmation
+    @State private var pointerSwitch: String?  // rel | abs, sent; the board restarts into it
     @State private var bluetoothSteps = false  // switched to Bluetooth here: the steps after it, ticked as they happen
     @State private var stuck = false  // not connected for a while: BoardRepairHint
 
@@ -379,6 +443,15 @@ struct BoardSettingsView: View {
                 if board.connected, let s = board.status {
                     ValueRow(title: "Mouse", value: s.inputState ?? "–")
                     ValueRow(title: "Mirroring", value: s.ap ?? "–")
+                }
+            }
+            if board.connected {
+                Section {
+                    NavigationLink { PointerSeeCheckPage(app: app, board: board) } label: {
+                        Label("Can You See the Pointer?", systemImage: "cursorarrow.motionlines")
+                    }
+                } footer: {
+                    Text("The board circles its pointer so you can check that it reaches this iPhone.")
                 }
             }
             if let mode = board.status?.hidm, board.connected || inputSwitch != nil { inputSection(mode) }
@@ -496,6 +569,7 @@ struct CalibrationRow: View {
             }
         }
         .tint(.primary)
+        .disabled(pointer.absolute)  // nothing to calibrate; it would only replace the relative mouse's (AutoCalibrator.run)
         .disabled(!ready || calibrator.busy)
     }
 }

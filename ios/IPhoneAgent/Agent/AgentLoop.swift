@@ -73,6 +73,10 @@ extension Gestures {
     @Published private(set) var running = false
     var pointerAt = CGPoint.zero  // last pointer position (screen fractions)
     var touchCheck = TouchCheck()  // gestures acknowledged by the board but not reaching the iPhone
+    /// The touch check saw the pointer work in this run (TouchCheck.works), once per run: PointerProof's evidence.
+    var onPointerWorks: (() -> Void)?
+    /// The touch check's probe ran (a pointer round changed nothing) and did not find the pointer, or could not tell.
+    var onPointerUnproven: (() -> Void)?
     var progress = NoProgress()  // the same action repeated while the screen stays much the same
     /// When the last gesture ended: the model never decides on a frame from before it.
     var lastActed = 0.0
@@ -244,7 +248,9 @@ extension Gestures {
     /// The last tree sent and its frame, for ScreenDiff; `screenDiff` is what changed from the tree before it.
     var lastTreeTexts: [String]?, lastTreeFrame: Data?, screenDiff: String?
     var lookTree: UITree?, lookFrame: Data?  // the actor's last look and its frame: its OCR, read once (lookLines)
+    var lookSent: Data?  // that look's model image (the tree is built on it; ElementsReport names it by its sha256)
     var shotLines: (shot: Data, lines: [DemoAnalysis.Line])?
+    var tapBand: (shot: Data, y: Int, lines: [DemoAnalysis.Line])?  // the band read around a tap (tapLabel)
     var seenLines = SeenLines(), recordAudits = 0  // RecordAudit
     var readPastStart = false  // the last screen read: its dated items all before the goal's dates
     var treeWait = FramePrep.treeWait  // a look waits this long for the on-device tree (tests on a slow runner: longer)
@@ -280,6 +286,7 @@ extension Gestures {
             metrics?.runStarted()
         }
         StepReport.shared.clear()
+        ElementsReport.shared.clear()
         UITree.ocrCache.clear()  // a new run never reuses the last run's OCR
         InputSource.shared.reset()  // the user may have switched keyboards between runs
         recalled = memory?.recall(chatContext.isEmpty ? task : task + "\n" + chatContext) ?? []
@@ -481,7 +488,10 @@ extension Gestures {
                     tree = ready.tree
                     lookClock.imageMs = ready.imageMs
                     lookClock.treeMs = ready.treeMs
-                    if ready.treeLate {
+                    if ready.treeLate, treeWait <= 0 {
+                        // not built yet: the look goes now, the tree goes on building for the tap checks (lookLines)
+                        DebugLog.write("tree not built yet: the look goes without its listing")
+                    } else if ready.treeLate {
                         treesLate += 1
                         DebugLog.write(String(format: "tree late: not built within %.1f s, the look goes without it", treeWait)
                                        + (wantsTree ? "" : "; no tree for the rest of the run (late \(treesLate) times in a row)"))
@@ -505,7 +515,8 @@ extension Gestures {
                 (lastTreeTexts, lastTreeFrame) = (texts, sent)
             }
             if role == "actor" {
-                (lookTree, lookFrame) = (tree, frame)
+                (lookTree, lookFrame, lookSent) = (tree, frame, sent)
+                if let tree, let sent { ElementsReport.shared.set(tree, image: sent) }
                 if let tree, !recordFields.isEmpty { seenLines.add(tree.lines.map(\.text)) }
             }
             if role == "actor", let frame, let sent { offerToRecorder(full: frame, sent: sent) }
@@ -1108,9 +1119,11 @@ extension Gestures {
         timing.motionMs = (await quiet?.value.s ?? 0) * 1000
         MainLag.shared.phase = "after gestures: frame and verdict"
         let moving = await still()
+        if let why = speculateBlocker { DebugLog.write("look-ahead off this round: \(why)") }
         if canSpeculate, let screen {
             let earlyStarted = now()
             let stood = await screen.settled(quiet: Self.earlyQuiet, least: Self.earlyLeast, most: 1.5, ignoring: spots, busy: moving)
+            _ = await awaitFrameSinceAction()  // the early frame must be from after the action
             timing.frameMs += (now() - earlyStarted) * 1000
             let early = screen.frame
             let mask = spots
@@ -1130,6 +1143,8 @@ extension Gestures {
                 near = false
             }
             let needsLanding = !big && target != nil && !Self.changedNearTarget(near)
+            if !needsLanding { DebugLog.write("look-ahead: early settle \(stood ? "stood" : "moving")") }
+            if needsLanding { DebugLog.write("look-ahead off this round: the tap needs its landing checked") }
             if !needsLanding, lookAheadStands(stood: stood) {
                 verdict(small)
                 confirmStill(quiet: busy, final: false)  // before the speculative prompt is built from the steps

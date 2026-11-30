@@ -46,10 +46,25 @@ import UIKit
             self.init(w: Int(w.rounded(.toNearestOrEven)), h: Int(h.rounded(.toNearestOrEven)))
         }
     }
+    /// A span a real screen can have. The reports' 20 calibrations in Nov 2026: sides 297...~2500, long/short side
+    /// 2.0...2.7 on iPhones; the junk ones were 29096 x 78292 (its first move reset a user's board), 66667 x 66667,
+    /// 5268 x 802 and 3498 x 374. Sides up to ~5x the largest real one; the long/short ratio within 0.5...1.6x the
+    /// screen's (the pointer's units are the same both ways). A span outside is not used, saved or moved by: the
+    /// calibration fails and the previous one stays.
+    static let spanSides = 100...12000
+    nonisolated static func plausible(_ s: Span, aspect: Double?) -> Bool {
+        guard spanSides ~= s.w, spanSides ~= s.h else { return false }
+        let ratio = Double(max(s.w, s.h)) / Double(min(s.w, s.h))
+        guard let aspect, aspect.isFinite, aspect > 0 else { return ratio < 4 }
+        let screen = max(aspect, 1 / aspect)
+        return (0.5 * screen...1.6 * screen) ~= ratio
+    }
+
     private struct Saved: Codable {
         var w: Int, h: Int, seen: [String: [[Double]]]?, quality: Double?, aspect: Double?, v: Int?, pace: Int?, ox: Double?, oy: Double?,
             gain: [[Double]]?
         var geometry: ScreenGeometry?  // iPad: orientation and shape it was made in
+        var link: String?  // usb | ble: the link the mouse went over (nil: saved before 2026-11-23, taken as usb)
     }
     static let speed = 10.0  // the board's speed per report (STEP), the probes' and every long move's
 
@@ -101,6 +116,13 @@ import UIKit
     private(set) var pace = 1  // the board's move pacing ("pace") when calibrated; 1 = firmware before it answered
     /// The connected board's pacing; a calibration made under another one no longer fits (iOS accelerates by speed).
     @Published var boardPace: Int?
+    /// The link the calibration was made over: usb | ble (nil: saved before it was kept, which fits either link: a
+    /// Bluetooth-only board's older calibration was made over Bluetooth, a USB board's over USB).
+    private(set) var calibratedOver: String?
+    /// The link the board's mouse goes over now (BoardStatus.hidTransport). A USB+BLE board switched with `hidmode`
+    /// keeps its calibration file, but iOS moves a Bluetooth pointer other distances: the same moves landed ~85% of
+    /// the way with a USB calibration (iPhone 15, 2026-11-23: span 510 x 1085 over USB, 606 x 1262 over BLE).
+    @Published var boardInput: String?
     /// The board takes `flick` (firmware 0.2.5); nil until tried, reset by a new board connection.
     var flickInOne: Bool?
     var log: (String) -> Void = { print($0) }
@@ -130,8 +152,10 @@ import UIKit
     }
 
     private func load(_ saved: Saved) {
-        calibratedSpan = Span(w: saved.w, h: saved.h)
-        (quality, aspect, pace, geometry) = (saved.quality, saved.aspect, saved.pace ?? 1, saved.geometry)
+        let span = Span(w: saved.w, h: saved.h)
+        // a junk span saved by an older build: calibrate again rather than move by it
+        calibratedSpan = Self.plausible(span, aspect: saved.aspect) ? span : nil
+        (quality, aspect, pace, geometry, calibratedOver) = (saved.quality, saved.aspect, saved.pace ?? 1, saved.geometry, saved.link)
         origin = CGPoint(x: saved.ox ?? 0, y: saved.oy ?? 0)
         gain = (saved.gain ?? []).filter { $0.count == 2 }.map { ($0[0], $0[1]) }
         for axis in ["x", "y", "lx", "ly"] where saved.v == Self.samplesVersion {
@@ -144,7 +168,7 @@ import UIKit
 
     /// Back to a `snapshot`: the previous calibration, or none (issue #96: a ±49.8% check was kept and used).
     func restore(_ snapshot: Data?) {
-        (calibratedSpan, quality, aspect, pace, origin, gain, geometry) = (nil, nil, nil, 1, .zero, [], nil)
+        (calibratedSpan, quality, aspect, pace, origin, gain, geometry, calibratedOver) = (nil, nil, nil, 1, .zero, [], nil, nil)
         (seen, pos) = (["x": [], "y": []], nil)
         if let snapshot, let saved = try? JSONDecoder().decode(Saved.self, from: snapshot) {
             load(saved)
@@ -156,6 +180,8 @@ import UIKit
 
     /// The board is an absolute mouse (flash.sh --abs): X/Y are screen fractions, so no homing, calibration or aiming.
     @Published var absolute = false
+    /// The last measure had a frame before and a new one after its nudge: a "not found" then means not on screen.
+    private(set) var measureHadFrames = false
     /// A Bluetooth HID board: iOS ignores its Home key, so Home is the swipe up from the home bar.
     var swipeHome = false
     /// iPad with a Bluetooth HID board: how many reports `home` pushes up (HomeTuning), nil for the board's own.
@@ -165,6 +191,10 @@ import UIKit
     static let absoluteSpan = Span(w: Int(32767), h: Int(32767))
     /// Per report for a flick (home, back): ~0.1 s for the whole stroke. The board's default glide is for lists.
     static let flickStep = 2000
+    /// iPad, absolute mouse: the finger stays this long at the top of the home swipe before the lift. Released at
+    /// once (one `flick` on the board) it opened the App Switcher every time; with only the reply's round trip
+    /// before the `release` it went Home, but not always (iPad Air M3, landscape, USB, 2026-11-27).
+    static let absoluteHomeLift = 0.06
     /// A list drag (`hold`): the finger starts slowly, then glides a little slower than the firmware's own pace (245),
     /// and rests before lifting. 2026-11-17: fast drags jerked the page (a header pulled down a lot) and stopped at
     /// a different place each time. `easeShare` of the first segment goes at `easeStep`.
@@ -172,8 +202,12 @@ import UIKit
     /// Relative mouse: where the drag's moves end (shares of the stroke), each shorter than the last, so it slows to a
     /// stop; then `stillReports` pairs of one-unit moves over `hold`.
     static let relativeEase = [0.7, 0.9, 1.0], stillReports = 4
+    /// The absolute mouse's still move (of 32767): about one pixel of a tall iPad screen (2360 px), as `move 0 1`.
+    static let absoluteStill = 16
 
-    var calibrated: Bool { absolute || span != nil && (boardPace ?? pace) == pace }
+    var calibrated: Bool { absolute || span != nil && (boardPace ?? pace) == pace && linkFits }
+    /// The calibration was made over the link the mouse uses now, or one of them is unknown.
+    private var linkFits: Bool { calibratedOver == nil || boardInput == nil || boardInput == calibratedOver }
 
     /// iPad: the screen turned. Each orientation keeps its own calibration (calibration-portrait.json,
     /// calibration-landscape.json): load the one for `current` if there is one, so turning back and forth calibrates
@@ -183,7 +217,7 @@ import UIKit
         let target = Self.file(for: current, base: baseFile)
         guard target != file || calibrated else { return }  // this orientation has none: nothing to load again
         file = target
-        (calibratedSpan, quality, aspect, pace, origin, gain, geometry) = (nil, nil, nil, 1, .zero, [], nil)
+        (calibratedSpan, quality, aspect, pace, origin, gain, geometry, calibratedOver) = (nil, nil, nil, 1, .zero, [], nil, nil)
         (seen, pos) = (["x": [], "y": []], nil)
         if let data = try? Data(contentsOf: target), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
             load(saved)
@@ -237,6 +271,10 @@ import UIKit
         if found.count == 2 {
             let (u1, x1, y1) = found[0], (u2, x2, y2) = found[1]
             fit = Span(w: Double(u2 - u1) / (x2 - x1), h: Double(u2 - u1) / (y2 - y1))
+        }
+        if let f = fit, !Self.plausible(f, aspect: screenAspect()) {
+            log("calibration: span \(f.w) x \(f.h) is no real screen's; kept the previous calibration")
+            return false
         }
         guard let s = fit else {
             log(found.count < 2 ? "calibration: pointer not found on screen, waiting for a tap"
@@ -300,8 +338,8 @@ import UIKit
     /// (0, 0); the manual calibration fits the offset too when the board's own check click arrives.
     func finishCalibration(x: Double, y: Double, move: Int = Pointer.calibrationMove) {
         (quality, aspect, pace, origin, gain) = (nil, screenAspect(), boardPace ?? pace, .zero, [])
-        geometry = currentGeometry()
-        guard let s = Span(w: Double(move) / x, h: Double(move) / y) else {
+        (geometry, calibratedOver) = (currentGeometry(), boardInput ?? calibratedOver)
+        guard let s = Span(w: Double(move) / x, h: Double(move) / y), Self.plausible(s, aspect: aspect) else {
             log(String(format: "calibration: tap at (%.3f, %.3f) gives no usable span", x, y))
             return
         }
@@ -313,13 +351,13 @@ import UIKit
     /// Touch-probe result: per-axis lines landed = a * units + b fitted from taps the app caught itself.
     /// The span is 1/a and the origin b; every probe becomes a landing sample, so `fix` corrects what is left.
     func applyProbe(x: ProbeFit.Line, y: ProbeFit.Line, samples: [(ux: Double, uy: Double, fx: Double, fy: Double)]) {
-        guard let s = Span(w: 1 / x.a, h: 1 / y.a) else {
+        guard let s = Span(w: 1 / x.a, h: 1 / y.a), Self.plausible(s, aspect: screenAspect()) else {
             log(String(format: "calibration: touch probe slopes %.5f / %.5f give no usable span", x.a, y.a))
             return
         }
         calibratedSpan = s
         (quality, aspect, pace) = (max(x.rms, y.rms), screenAspect(), boardPace ?? pace)
-        (origin, gain, geometry) = (CGPoint(x: x.b, y: y.b), [], currentGeometry())
+        (origin, gain, geometry, calibratedOver) = (CGPoint(x: x.b, y: y.b), [], currentGeometry(), boardInput ?? calibratedOver)
         seen = ["x": [], "y": []]
         for p in samples {
             remember("x", (p.ux / Double(s.w) + x.b, p.fx))
@@ -365,11 +403,11 @@ import UIKit
 
     /// Calibration plus the observed landings, so the correction survives a restart.
     private func save() {
-        guard let span else { return }
+        guard let span, !absolute else { return }  // the file is the relative mouse's (AutoCalibrator.run)
         if Self.iPadPointer, let geometry { file = Self.file(for: geometry, base: baseFile) }
         let saved = Saved(w: span.w, h: span.h, seen: seen.mapValues { $0.map { [$0.0, $0.1] } }, quality: quality,
                           aspect: aspect, v: Self.samplesVersion, pace: pace, ox: origin.x, oy: origin.y,
-                          gain: gain.map { [$0.0, $0.1] }, geometry: geometry)
+                          gain: gain.map { [$0.0, $0.1] }, geometry: geometry, link: calibratedOver)
         try? JSONEncoder().encode(saved).write(to: file)
     }
 
@@ -460,12 +498,32 @@ import UIKit
 
     /// Whether the pointer shows on screen at all: wiggled twice and looked for near `p`, then anywhere (TouchCheck).
     /// nil = no live screen or calibration, or the board did not answer.
+    /// The absolute mouse: nil too. Its wiggle is an emulated move sized by the relative mouse's calibration (when
+    /// one is kept), so the search looked for the wrong shift and could report a pointer that works as missing.
     func pointerSeen(near p: CGPoint) async -> Bool? {
-        guard let screen, screen.live, span != nil else { return nil }
+        guard !absolute, let screen, screen.live, span != nil else { return nil }
+        var fresh = true
         do {
-            for _ in 0..<2 { if try await measure(p.x, p.y, model: false) != nil { return true } }
+            for _ in 0..<2 {
+                if try await measure(p.x, p.y, model: false) != nil { return true }
+                fresh = fresh && measureHadFrames
+            }
         } catch { return nil }
-        return false
+        // not found anywhere (find falls back to the whole screen); sure only when both looks had new frames
+        return PointerProof.judge(found: false, freshFrames: fresh, mirroring: screen.live, absolute: absolute)
+            .map { $0 == .seen }
+    }
+
+    /// PointerProof's look: the pointer nudged and back, searched for on the whole mirrored screen. nil: can't tell.
+    func proveVisible() async -> PointerProof.Verdict? {
+        guard let screen, screen.live, !absolute, span != nil else { return nil }
+        // A pointer at rest fades out, and on a still screen the 12-unit nudge only woke it: no new frame came within
+        // 1.2 s, every look said can't tell and the chip stayed yellow (13 Pro, 2026-11-30). Moved to the middle
+        // first, as every tap is (`point`), it shows and the screen moves; then it is looked for there.
+        let middle = CGPoint(x: 0.5, y: 0.5)
+        do { try await point(middle.x, middle.y) } catch { return nil }
+        let seen = await pointerSeen(near: middle)
+        return seen.map { $0 ? .seen : .unseen }
     }
 
     /// measure (pixels only), with a reading far from the target taken again: a word tile flying into Duolingo's
@@ -502,8 +560,10 @@ import UIKit
 
     /// Wiggle the pointer and find it on screen, near the target first, then anywhere. model: ask the vision
     /// model when the pixels don't show it (~20 s, rarely right); a tap's aim never waits for that.
+    /// Never with the absolute mouse: it lands where it is aimed (no position to find or learn), and the nudge is
+    /// sized by the relative mouse's span, so the search would only cost a wiggle and a few hundred ms per look.
     private func measure(_ x: Double, _ y: Double, model: Bool = true) async throws -> CGPoint? {
-        guard let screen, let span else { return nil }
+        guard !absolute, let screen, let span else { return nil }
         // iPad: the target is on the screen, the search on the frame (letterboxed, maybe); nil geometry on iPhone
         let geometry = currentGeometry(), rect = geometry?.contentRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
         let near = geometry?.framePoint(fromScreen: CGPoint(x: x, y: y)) ?? CGPoint(x: x, y: y)
@@ -537,6 +597,7 @@ import UIKit
         try await device.send("move \(-sentNudge) 0")
         pos = previousPosition
         let shift = Double(nudge) / Double(span.w) * rect.width
+        measureHadFrames = before != nil && after != nil
         guard let before, let after else {
             log(after == nil ? "pointer: no new frame after the nudge" : "pointer: no frame before the nudge")
             return nil
@@ -736,7 +797,7 @@ import UIKit
 
     func tap(_ x: Double, _ y: Double, aim: Bool = false) async throws {
         lastTapAt = CGPoint(x: x, y: y)
-        if recalibration.tap() { try await recalibrate() }
+        if !absolute, recalibration.tap() { try await recalibrate() }
         let from = pos  // where the tracked pointer was, for a tap that set off something else (another app in front)
         try await point(x, y, aim: aim)
         log(String(format: "tap (%.3f, %.3f): pointer from %@ to %@", x, y, from.map { "\($0.0) \($0.1)" } ?? "unknown",
@@ -811,7 +872,7 @@ import UIKit
                                  step: hold && points.count == 2 ? Self.dragStep : nil, held: true)
                 from = p
             }
-            if hold && !absolute { try await restStill() } else if hold { try await Task.sleep(nanoseconds: UInt64(Self.hold * 1e9)) }
+            if hold && (!absolute || swipeHome) { try await restStill() } else if hold { try await Task.sleep(nanoseconds: UInt64(Self.hold * 1e9)) }
         } catch {
             _ = try? await device.send("release")
             throw error
@@ -824,14 +885,18 @@ import UIKit
     /// length). One-unit moves there and back tell it the finger stands still.
     /// Bounded by time, at least one pair: each move waits for the board's answer, and 4 pairs took 1.8 s instead of
     /// `hold` (2026-11-19, 14 swipes of one run).
+    /// The absolute mouse over Bluetooth too: a raw drag released right after its glide scrolled on (iPad Air M3,
+    /// 2026-11-26); there the pair is `abs` one `absoluteStill` step down and back, at the drag's end. Over USB the
+    /// absolute mouse rests silently, as checked (2026-11-18).
     private func restStill() async throws {
         let gap = Self.hold / Double(Self.stillReports * 2)
         let deadline = Date().addingTimeInterval(Self.hold * 2)
+        let at = absolute ? pos : nil
         for pair in 0..<Self.stillReports {
             if pair > 0, Date() >= deadline { break }
-            try await device.send("move 0 1")
+            try await device.send(at.map { "abs \($0.0) \(min($0.1 + Self.absoluteStill, Self.absoluteSpan.h))" } ?? "move 0 1")
             try await Task.sleep(nanoseconds: UInt64(gap * 1e9))
-            try await device.send("move 0 -1")
+            try await device.send(at.map { "abs \($0.0) \($0.1)" } ?? "move 0 -1")
             try await Task.sleep(nanoseconds: UInt64(gap * 1e9))
         }
     }
@@ -854,6 +919,8 @@ import UIKit
             log("open \(name): opened by scheme")
             return .opened
         }
+        // read and readBoxes are the same OCR: one read per frame (an open read each frame twice, ~1 s each, 2026-11-29)
+        let ocr = OpenOCR(languages: UITreeOCR.languages(for: name), fast: OpenOCR.latin(name))
         var opener = AppOpener(home: { [self] in
             let before = screen?.live == true ? screen?.frame : nil
             // USB: the board's Home key works; over Bluetooth it answers an error, and cmd+h with an app in front did
@@ -874,7 +941,9 @@ import UIKit
                 log("open: an app in front; flicking up from the home bar")
             }
             var sent = now()
-            try await homeSwipe()
+            // full speed at once: the gentle flick left the app in front on 30-50% of opens, each a 5 s second try
+            // (2026-11-29 suites); the gentle setting is for the flick at a run's start (Henry 2026-11-11)
+            try await homeSwipe(full: true)
             // a big change in the first frames: left (no text read). The first flick often only woke the pointer
             // (2026-11-26: Settings stayed): once more at full speed while the same app is in front
             if let first = await screen.fresh(since: sent, timeout: 1.0), await Vision.off({ Vision.bigChange(before, first) }) { return }
@@ -887,24 +956,24 @@ import UIKit
         }, key: { [self] in try await key($0) }, type: { [self] query in
             // letters straight to the board: the keyboard check before them read the screen twice, 5.3 s for
             // "rednote" (2026-11-26), and the opener handles letters left composing on the pinyin keyboard itself
+            // (space for the candidate bar, or at once when Pinyin is known: pinyinKnown)
             if query.allSatisfy(\.isASCII) { _ = try await device.send("type \(query)") } else { _ = try await type(query) }
         }, look: { [weak self] in
             guard let screen = self?.screen, screen.live else { return nil }
-            await screen.settled(quiet: 0.5, least: 1.0, most: 3.0)
+            // least 0.6 s, most 1.2 s: the relooks cover a picture still behind the typing. Spotlight's caret and the
+            // Home Screen's icons never stand still, so each look ran to 3 s, twice per open (2026-11-29 suites)
+            await screen.settled(quiet: 0.4, least: 0.6, most: 1.2)
             return screen.frame
         }, read: { jpeg in
-            guard let image = Vision.image(jpeg) else { return [] }
-            // Chinese names need zh-Hans named (the automatic pick drops small ones), the device's language too
-            let languages = UITreeOCR.languages(for: name)
-            return await UITreeOCR.lines(image, languages: languages, whole: true).map(\.text)  // "App Store" stays one
+            await ocr.lines(jpeg).lines.map(\.text)  // "App Store" stays one
         }, ownAppInFront: { [weak self] in self?.ownAppInFront?() ?? false }, paste: nil,
            searchButton: { [weak self] in try await self?.tapSearchButton() ?? false },  // no clipboard: pasting into Spotlight asks for permission, a box the board can rarely reach (Henry 2026-11-12)
-           readBoxes: { jpeg in
-            guard let image = Vision.image(jpeg) else { return ([], .zero) }
-            let lines = await UITreeOCR.lines(image, languages: UITreeOCR.languages(for: name), whole: true)
-            return (lines, CGSize(width: image.width, height: image.height))
-        }, tapAt: { [self] p in try await tap(p.x, p.y, aim: true) })
+           readBoxes: { jpeg in await ocr.lines(jpeg) }, tapAt: { [self] p in try await tap(p.x, p.y, aim: true) })
         opener.glance = { [weak self] in self?.screen?.live == true ? self?.screen?.frame : nil }
+        // the letters, not the Han name through HanTyper: its reads cost 1-3 s (13 s on an iPhone X) and a Han query
+        // gets no Return on the Top Hit, only the slower tap; the opener reads the results after the space anyway
+        opener.pinyinKnown = { InputSource.shared.state == .pinyin }
+        opener.pinyinSeen = { if InputSource.shared.state == .unknown { InputSource.shared.state = .pinyin } }
         opener.freshAfter = { [weak self] delay in
             guard let self, let screen, screen.live else { return nil }
             return await screen.fresh(since: now() + delay, timeout: delay + 1.5)
@@ -944,11 +1013,15 @@ import UIKit
     func homeSwipe(full: Bool = false) async throws {
         defer { pos = nil }  // edge clamping or a cancelled stroke invalidates the tracked position
         try Task.checkCancellation()
-        try await point(0.5, absolute ? 0.999 : 0.995)
+        try await point(0.5, 0.995)
         if absolute {
+            // Down into the bottom edge, as the relative mouse pushes past it below: parked at 0.999 with no move
+            // into the edge, the press there sometimes did not start the home swipe (iPad, 2026-11-27).
+            try await point(0.5, 1)
             do {
                 try await device.send("press")
                 try await moveTo(dx(0.5), dy(0.15), rehome: false, flick: true)
+                if Self.iPadPointer { try await Task.sleep(nanoseconds: UInt64(Self.absoluteHomeLift * 1e9)) }
             } catch {
                 _ = try? await device.send("release")
                 throw error
@@ -1035,5 +1108,43 @@ enum HomeTuning {
 
     static func store(_ n: Int, landscape: Bool, defaults: UserDefaults = .standard) {
         defaults.set(n, forKey: key(landscape: landscape))
+    }
+}
+
+/// One OCR read per frame for an open: AppOpener reads a frame's words and then their boxes.
+final class OpenOCR: @unchecked Sendable {
+    private let languages: [String]?
+    /// Vision's fast level: a Latin name on a phone in a Latin language. In the background iOS gives Vision no GPU and
+    /// an accurate read of Spotlight took 1-2 s on the 13 Pro, 3-4 reads per open (2026-11-29).
+    private let fast: Bool
+    private let lock = NSLock()
+    private var recent: [(Data, Task<([(text: String, box: [Int])], CGSize), Never>)] = []  // the Home frame read in the background stays
+
+    init(languages: [String]?, fast: Bool = false) { (self.languages, self.fast) = (languages, fast) }
+
+    /// The name and every language the phone reads are in Latin script (no CJK, Cyrillic, Arabic, Thai…).
+    static func latin(_ name: String, device: [String] = UITreeOCR.device) -> Bool {
+        let latinLanguages = ["en", "fr", "de", "es", "it", "pt", "nl", "sv", "da", "nb", "fi", "pl", "cs", "tr", "id", "ms", "vi", "ro", "hu"]
+        return name.unicodeScalars.allSatisfy(\.isASCII)
+            && device.allSatisfy { lang in latinLanguages.contains { lang.lowercased().hasPrefix($0) } }
+    }
+
+    func lines(_ jpeg: Data) async -> (lines: [(text: String, box: [Int])], size: CGSize) {
+        let (languages, fast) = (self.languages, self.fast)
+        let task: Task<([(text: String, box: [Int])], CGSize), Never> = lock.withLock {
+            if let hit = recent.first(where: { $0.0 == jpeg }) { return hit.1 }
+            let task = Task {
+                guard let image = Vision.image(jpeg) else { return ([(text: String, box: [Int])](), CGSize.zero) }
+                // Chinese names need zh-Hans named (the automatic pick drops small ones), the device's language too
+                let started = now()
+                let lines = await UITreeOCR.lines(image, languages: languages, whole: true, fast: fast)
+                DebugLog.write(String(format: "open: read %d lines in %.0f ms%@", lines.count, (now() - started) * 1000, fast ? " (fast)" : ""))
+                return (lines, CGSize(width: image.width, height: image.height))
+            }
+            recent = Array((recent + [(jpeg, task)]).suffix(4))
+            return task
+        }
+        let (lines, size) = await task.value
+        return (lines, size)
     }
 }
