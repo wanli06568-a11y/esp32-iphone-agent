@@ -8,8 +8,11 @@ application layer.
 ## Discovery
 The board advertises (legacy PDUs, connectable) under one of two identities at a time:
 - the app's: the board's public address, service `...0000` (docs/ble-protocol.md).
-- the CLI's: a random static address picked at every boot, service `...0010`, same name `ESP32 Agent XXXX`.
-  No central can hold a bond for an address that changes every boot, so the OS never tries to encrypt.
+- the CLI's: a random static address derived from the board's Bluetooth MAC (the same every boot, so a computer lists
+  the board once), service `...0010`, same name `ESP32 Agent XXXX`. Nothing on `...0010` needs link encryption, so
+  the OS never asks to pair; the link is secured in the application layer below. On this identity the
+  board hides its keyboard (HID) service from every request (firmware 0.2.13), since macOS asks to pair with any HID
+  device it finds.
 
 With the app connected it advertises the CLI's (which then gets `owner app`, busy); with the CLI connected, the app's
 (the app can always take over); with neither, they take turns, the app's 750 ms and the CLI's 250 ms of each second.
@@ -122,6 +125,23 @@ the session moves there and BLE stays connected as the way back.
   lock the board to its iPhone this way), `own off` forgets it.
 - `ESP32AGENT_TRANSPORT=ble` (or `esp32agent net via ble`) keeps the session on BLE.
 
+## USB link
+A computer the board is plugged into by USB (the web Playground over Web Serial) uses the board's USB serial port
+(firmware 0.2.14). About 750 KB/s against Bluetooth's ~16 KB/s, so a late joiner gets the video it missed in seconds.
+- **Records** `[0xA5 0x5A][u16 LE length][frame]` carry the frames above, unchanged: up to 1460 bytes from the board,
+  600 to it. A record starts only at the beginning of a line; anything else is a text line, so the plain serial
+  commands (`0 status` and the like) keep working when no session is up. While a session is up the board prints no
+  log lines on the port.
+- **Open at any baud rate except 1200** (a USB CDC port ignores it; 1200 restarts the board into its download mode).
+- **PAIR needs no pairing window** on USB: whoever plugged the board in is near it. HELLO/WELCOME as over BLE.
+- **Input mode.** In Bluetooth input mode the board's USB offers only the serial port (no mouse or keyboard to this
+  computer). In USB input mode the USB link refuses mouse and keyboard commands with `err switch the board to
+  Bluetooth input first (hidmode ble)`; `hidmode ble` is allowed and restarts the board into Bluetooth input. The
+  USB product id stays 0x841F in both modes.
+- **Session end.** Closing the port ends the session. When the board drops it (the app took the board) it sends an
+  error frame `session dropped` first, since the port stays open; the status sent before says why (`owner` `app`).
+  The CLI's status has `link` `via` `usb`.
+
 ## Sharing the phone with the app
 One side drives the phone at a time, and the app wins (`hardware/hid_bridge/src/hid/arbiter.h`). The app runs
 unchanged and never sees a new error.
@@ -134,6 +154,41 @@ unchanged and never sees a new error.
 - **Settings stay the app's.** `res fps txpower coex app log unpair` answer `err not available from the CLI`
   (`net` is allowed: the Wi-Fi link needs it).
 - **Video.** The CLI's video runs on its own task and buffers; it only runs while the CLI owns the board.
+  While the app is idle (owner `none`) and a computer is linked on the CLI's identity, the app's BLE video
+  pauses (its link may be one iOS keeps up for a killed app); the app's next real command resumes it from the
+  IDR. Until a computer's session is up, video keeps a small share of the radio so PAIR/HELLO get through.
 - **Intents** stay in the app: what the CLI does is not recorded there.
+
+
+## Android screen
+An Android phone doesn't mirror to the board, so the Manina Android app shares its screen with the CLI over the LAN
+(Settings › Board › Share screen with the computer; `android/…/service/ShareService.kt`, `share/`). No firmware change:
+the board only relays the offer, using the existing `heard` commands.
+- **Offer.** Per sharing session the app makes a random 16-byte `S` and opens a TCP port, then sends the board
+  `heard manina-screen/1 <ip:port>[,<ip:port>…] <S hex>` over its bonded link (again every 40 s while no CLI is
+  connected: the board keeps `heard` lines 60 s). `heard` and `hear` don't count as the app using the phone. The
+  CLI reads the newest offer with `heard` over its own session and leaves it out of `listen`. Only a client paired
+  with the board (holding a `K`) can read `S`; the app itself never learns any `K`.
+- **Records** `[u32 LE length][frame]` (at most 32 MiB; zero length: keepalive).
+```
+HELLO    0x21  c_nonce[16]                                  # CLI → phone
+WELCOME  0xA1  a_nonce[16] mac[16]                          # phone proves S
+mac   = HMAC-SHA256(S, "screen-welcome" || c_nonce || a_nonce)[0:16]
+okm   = HKDF-SHA256(ikm=S, salt=c_nonce || a_nonce, info="manina-screen-session-v1", L=32)
+k_c2a = okm[0:16]   k_a2c = okm[16:32]
+DATA  0x10  ctr u32 LE, ciphertext, tag[12]                 # as above; stream 'C' CLI → phone, 'P' phone → CLI
+```
+  The CLI proves `S` with its first DATA frame (`'h'` + `{"cli":"esp32agent X"}`); until it decrypts the phone sends
+  nothing. Counters start at 1 and grow by exactly 1 (TCP loses nothing): anything else ends the link.
+- **Messages.** CLI: `'h'` hello, `'p'` ping every 2 s (the phone drops a link quiet for 6 s). Phone: `'s'` status
+  `{"w","h","rot","pointer":"abs"|"mouse"}` first; `'v'` frame `captured u64 LE (phone ms), rotation u8, JPEG` whenever
+  the screen changed; `'n'` tick `now u64 LE` 4 times a second while it didn't (the last frame is still the screen:
+  the CLI's settle and fresh-frame waits work as with AirPlay); `'e'` reason, then close (`busy: …` when the app
+  starts a task or a recording, which always stops the sharing first). One CLI at a time: a new one replaces the old.
+- **Taps** go through the board as before. `pointer` `abs`: the CLI sends `abs X Y` (0-32767 in the display's natural
+  orientation, turned back from `rotation`) then `click`; swipes glide `abs X Y 400` with the pen pressed. `mouse`
+  (old kernels): the relative pointer, calibrated and aimed on these frames. Home is `key cmd+enter`.
+
+Test vectors: `cli/testdata/screen_vectors.json` (checked by `go test ./cli/...` and the app's `ScreenProtoTest`).
 
 Test vectors: `cli/testdata/vectors.json` (checked by `hardware/tests` and `go test ./cli/...`).

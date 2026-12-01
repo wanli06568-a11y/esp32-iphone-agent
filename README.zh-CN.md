@@ -52,6 +52,8 @@ AI 编程助手（Claude Code、Codex、Cursor、Copilot 等）：如果复制�
 <p align="center"><a href="https://manina.ai/zh?ref=github"><img src="docs/images/hero-zh.png" alt="Manina AI：让 AI 操作你的 iPhone。不越狱，不用电脑，只要一块 7 美元的板子。" width="100%"></a></p>
 
 <p align="center">
+  <a href="https://huggingface.co/manina-ai/Manina-4B-HD-1.0?utm_source=github&utm_medium=readme_badge&utm_campaign=model-launch"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Manina--4B--HD--1.0-111111?style=flat-square" alt="Hugging Face Model: Manina-4B-HD-1.0"></a>
+  <a href="https://huggingface.co/spaces/henryht11111/Manina-4B-HD-1.0-Demo?utm_source=github&utm_medium=readme_badge&utm_campaign=model-launch"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Demo%20Space-%E5%9C%A8%E7%BA%BF%E8%AF%95%E7%94%A8-111111?style=flat-square" alt="Hugging Face Demo Space"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111111?style=flat-square" alt="License: MIT"></a>
   <a href="https://github.com/onehumanbeing/esp32-iphone-agent/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/onehumanbeing/esp32-iphone-agent/ci.yml?style=flat-square&label=CI" alt="CI"></a>
   <img src="https://img.shields.io/badge/iOS-16.4%2B-111111?style=flat-square&logo=apple" alt="iOS 16.4+">
@@ -70,12 +72,20 @@ AI 编程助手（Claude Code、Codex、Cursor、Copilot 等）：如果复制�
 
 <p align="center"><img src="docs/images/highlights-zh.png" alt="1.0.2 和 1.0.3 新功能：能听到手机的声音、免费的 Jev 线路、长任务与逐步回放" width="100%"></p>
 
+- **安卓 App。** 同样的 Agent 跑在安卓手机上，见 [android/](android/)：板子通过蓝牙配对成指针和键盘，App 自己截屏（Android 6.0 及以上；Google Play 版需要 Android 7.0，不用账号就能用 Manina AI Free）。它是 iOS App 的移植，由 AI 编程 Agent 照着 iOS 源码几乎一次生成。即将上架 Google Play。遇到 bug？提个 issue 并附上那次运行的 trace（打开那次运行，⋯ › 导出 trace），我们来分析。
 - **蓝牙模式（1.0.8，固件 v0.2.7）。** 同一个固件里两种输入都有：板子可以是 iPhone 的 USB 鼠标键盘，也可以是蓝牙鼠标键盘，在 App 里切换。蓝牙模式下手机不用插线，Lightning 机型不需要相机转换器；这时板子要自己供电（USB 充电头或充电宝）。基于 [@cy41](https://github.com/cy41) 的蓝牙键鼠工作（[#94](https://github.com/onehumanbeing/esp32-iphone-agent/pull/94)）。
 - **能听到手机的声音。** 板子转发 AirPlay 音频，iPhone 本机转成文字，听力题、语音提示都能处理。[原理](https://manina.ai/zh/docs/listen?ref=github)。
 - **免费的 Jev 线路。** 简单的步骤 Jev 不到一秒就做完，其余交给大模型；Agent loop 也重做了，每步只调一次模型。
 - **长任务。** 不再 40 步就停，停下的任务可以接着跑；每次运行都能在手机上逐步回放。
 
 在 [TestFlight](https://testflight.apple.com/join/1xQHgJcA) 安装（App Store 版本审核中）。需要板子固件 v0.2.4。[完整更新记录](https://manina.ai/zh/docs/changelog?ref=github)。
+
+## 模型
+
+- **`Manina-4B-HD-1.0`：开放权重（非商业研究许可，全程 0 用户数据）。** 4B 参数，基于 [`Qwen/Qwen3.5-4B`](https://huggingface.co/Qwen/Qwen3.5-4B) 构建。单次前向确定性解码（`<= 1,280` 视觉 token，零多轮裁剪）下，在 `ScreenSpot-v2 mobile` 取得 **485 / 501 (96.81%)**（无文字小图标 **93.36%**，同预算较 `Qwen3.5-4B` 基座减少 **36.4%** 图标失误；公开榜单上仅有两款 72B 大模型高于此分），全量 1,272 题取得 **1,198 / 1,272 (94.18%)**（`support_kl`）/ **1,200 / 1,272 (94.34%)**（`support_kl_iou`）。
+- **`Manina-4B-Lite-1.0`：真机 App、Web Playground 与托管 API。** 640 视觉 token 闭环定位与动作模型，在线延迟 **`84 ms /v1/locate · 113 ms /v1/act (server P50, A100)`**（快于人类约 `250 ms` 视觉反应时间），已在 2,250+ TestFlight 用户中接管 50% 以上的实时动作步。可在 Web Playground 用数据线直插 Android（免额外硬件），或搭配 $7 XIAO ESP32-S3 连接未越狱 iPhone（现可用 `npm i -g esp32agent`；**Manina CLI — OpenCode for Phone-Use** 即将推出）：[manina.ai](https://manina.ai/zh?utm_source=github&utm_medium=readme&utm_campaign=model-launch)。
+
+**[🤗 模型权重](https://huggingface.co/manina-ai/Manina-4B-HD-1.0?utm_source=github&utm_medium=readme&utm_campaign=model-launch)** · **[🤗 在线 Demo Space](https://huggingface.co/spaces/henryht11111/Manina-4B-HD-1.0-Demo?utm_source=github&utm_medium=readme&utm_campaign=model-launch)** · **[⚡ Web Playground 与 Lite API](https://manina.ai/zh?utm_source=github&utm_medium=readme&utm_campaign=model-launch)**
 
 ## 为什么用一块板子
 
@@ -245,6 +255,7 @@ hermes plugins install onehumanbeing/esp32-iphone-agent/integrations/hermes --en
 
 ```
 ios/        App（SwiftUI）：蓝牙连接、H.264 解码、Agent、引导、回放、实时活动、小组件；单元测试
+android/    安卓 App（Kotlin、Compose）和它的板子固件（android/firmware/）：同样的 Agent、截屏、板子作蓝牙笔
 prompts/    App 用的规划器 / 执行器提示词
 hardware/   ESP32-S3 固件（Arduino）：蓝牙 GATT、热点、AirPlay 接收端、USB HID；刷写脚本、
             主机测试、Mac 蓝牙调试工具（hardware/tools）
@@ -268,6 +279,7 @@ Debug 版 App，`harness/fw.sh` 编译固件并拷进 App，由 App 装到板子
 
 - [x] 去掉电脑：板子负责镜像和点击，手机上的 App 负责思考
 - [x] iPad 竖屏和横屏（每个方向单独校准；共用提示词，另加 `prompts/devices/ipad.md` 里自己的规则）
+- [x] 安卓手机（[android/](android/)，即将上架 Google Play）
 - [ ] iPhone 横屏 App（坐标和校准目前按竖屏）
 - [x] 中文输入（通过板子的键盘按拼音输入；ctrl+space 切换英文和拼音）
 - [ ] 更快：一次模型调用多个动作，只在需要时校正指针

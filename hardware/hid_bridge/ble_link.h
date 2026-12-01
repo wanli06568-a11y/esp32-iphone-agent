@@ -18,6 +18,7 @@ void ble_reply(const String &line, char dest = FROM_APP);         // queued; sen
 void ble_status(const String &json);               // latest wins; sent before any further video
 void ble_cli_status(String full, String compact);  // to the CLI, the form that fits its MTU
 size_t ble_video_room();                           // payload bytes per video notify; 0 = nobody listening
+bool ble_app_video_yields();                       // the app idle and a computer linked: no app video over BLE (ble_slots.h)
 bool ble_video_send(const uint8_t *p, size_t n);   // waits for free buffers; false = gave up
 void ble_unpair();
 
@@ -26,6 +27,7 @@ uint8_t ble_phy();       // 1 or 2 (Mbit)
 uint32_t ble_kbps();     // video bytes out, last second
 uint32_t ble_drops();    // video notifies we failed to send
 uint32_t ble_reply_drops();  // replies that never got out to a subscribed peer
+unsigned ble_tx_stack_left();  // the ble_tx task's smallest free stack so far, in bytes
 int ble_peers();         // connected centrals
 // For the `diag` lines: running totals since boot; maxWaitMs (the longest a notify waited for the host to take it,
 // any channel) restarts on every call.
