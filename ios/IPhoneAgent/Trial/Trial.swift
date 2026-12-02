@@ -19,9 +19,13 @@ import UIKit
         .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
     nonisolated static var available: Bool { URL(string: origin)?.host != nil }
     nonisolated static var baseURL: String { origin + "/v1" }
-    nonisolated static let model = "handsy-qwen"
-    /// The gateway's planner model for the rounds that need judgement (AgentLoop+Checkpoint).
-    nonisolated static let plannerModel = "handsy-planner"
+    /// The free line's agent model id (Hy and Manina-4B behind the gateway). Was "handsy-qwen" before 1.0.14, which
+    /// read as if Qwen answered; the gateway still takes the old ids from older apps.
+    nonisolated static let model = "manina-agent"
+    /// The gateway's planner model for the rounds that need judgement (AgentLoop+Checkpoint). Was "handsy-planner".
+    nonisolated static let plannerModel = "manina-planner"
+    /// A reply served by the agent model, under its new or its old id.
+    nonisolated static func isAgentModel(_ served: String?) -> Bool { served == model || served == "handsy-qwen" }
     /// Recording analysis (the gateway's recording.py): owner phones and, later, paying users; never the free line.
     nonisolated static var recordingBaseURL: String { origin + "/recording/v1" }
     nonisolated static let recordingModel = "handsy-recording"
@@ -422,6 +426,19 @@ import UIKit
         guard !leaseLost else { throw LLMError.leaseEnded(lostReason) }  // ended on the server
         return ["Authorization": "Bearer \(token)", "X-Device-ID": deviceID, "X-Device-Model": DeviceInfo.model,
                 "X-Lease-ID": lease.id, "X-Lease-Token": lease.token, "X-Run-ID": lease.run]  // X-Request-ID: LLMClient
+    }
+
+    /// Team dev builds (development App Attest, Xcode runs): the gateway's own chat line, any Infron model, no key
+    /// (gateway dev_chat.py). Settings › Model › Others with this Base URL and no key; a dev feature can call
+    /// `devChatBaseURL + "/chat/completions"` with `devHeaders()`. Store builds' installs are refused (403).
+    nonisolated static var devChatBaseURL: String { origin + "/dev/v1" }
+    nonisolated static func isDevChat(_ baseURL: String) -> Bool {
+        available && baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) == devChatBaseURL
+    }
+    /// Enrolls this install first when it never has (App Attest), like the free line's first run.
+    func devHeaders() async throws -> [String: String] {
+        let token = try await enrolledToken()
+        return ["Authorization": "Bearer \(token)", "X-Device-ID": deviceID, "X-Device-Model": DeviceInfo.model]
     }
 
     /// Recording analysis, no lease: the Manina AI key (it pays per call), else the enrolled install's own token.
