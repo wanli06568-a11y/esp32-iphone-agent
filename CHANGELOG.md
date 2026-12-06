@@ -2,6 +2,20 @@
 
 Full changelog with board firmware and every channel: [manina.ai/docs/changelog](https://manina.ai/docs/changelog?ref=github).
 
+## App 1.0.15 · firmware 0.2.17 (TestFlight)
+
+**Fewer wasted steps: the agent taps a screen that keeps moving instead of looking again, and it opens an app for real when it was switched away.**
+
+- A first target that keeps changing by itself (carousels, animations) is tapped instead of looked at again and again.
+- "Already open" is no longer taken on the steps' word alone: when the screen shows another app or the Home Screen, the model opens it again for real.
+- A lone button at the foot of the screen (Continue and the like) is tapped on its words; only a real tab bar's labels are lifted.
+- AssistiveTouch: a menu found open before a tap is closed first, and a faded button a tap already hit is moved aside. Moving it aside before strokes is in, behind a switch that is off for now.
+- App Store Get / Install is handled, and "already open" is said once per real open.
+- Pinyin left as letters on a page is recognised and fixed; diagnostics are asked for only after the review cover is gone.
+- Notifications: a tap on one no longer crashes the app (#245).
+- Chinese typing: pinyin goes in without the ' syllable mark, with a short pause around each committed run, so fewer single characters and wrong homophones (#246).
+- Firmware 0.2.17: the CLI's video goes on from its last unit after a gap (#102).
+
 ## App 1.0.14 · firmware 0.2.16 (TestFlight)
 
 **Long tasks keep going, Safari opens reliably, and on iOS 27 the app can see the screen itself (Screen Recording), with no Mirroring.**
@@ -21,6 +35,10 @@ Full changelog with board firmware and every channel: [manina.ai/docs/changelog]
 
 ## Unreleased (main)
 
+- Handsy CLI 0.1.9 on npm: `esp32agent` 0.1.10 and `dsh-esp32agent` 0.1.8 install the cli-v0.1.9 binaries: going Home swipes a second time only when a fresh picture shows the screen unchanged (a late picture made it swipe again on the Home Screen, which opened the app switcher); `esp32agent serve` keeps the daemon running, so an agent no longer meets a new daemon with frozen video after 10 quiet minutes.
+- Handsy CLI 0.1.8 on npm: `esp32agent` 0.1.9 and `dsh-esp32agent` 0.1.7 install the cli-v0.1.8 binaries: going Home over Bluetooth skips Cmd+H (iOS ignores it there), starts the swipe up on the home bar even when the pointer has drifted, and swipes once more if the first left the screen as it was (2 to 3 s instead of about 8, 6 of 6 on an iPhone 15); `swipe` takes `flick` (MCP) / `--flick` (`io swipe`) to let go while moving.
+- Handsy CLI 0.1.7 on npm: `esp32agent` 0.1.8 and `dsh-esp32agent` 0.1.6 install the cli-v0.1.7 binaries: `esp32agent serve` gives an agent on another computer the MCP tools, over HTTP (token required) or by dialing out to a relay.
+- Handsy CLI 0.1.6 on npm: `esp32agent` 0.1.7 and `dsh-esp32agent` 0.1.5 install the cli-v0.1.6 binaries: the macOS build runs on macOS 12 and later (#224); the video goes on from its last unit after a gap on firmware 0.2.17, and turns on the old way on earlier firmware (#102); Go 1.26.11 (#212).
 - Handsy CLI 0.1.5 on npm: `esp32agent` 0.1.6 and `dsh-esp32agent` 0.1.4 install the cli-v0.1.5 binaries (fixes #192, #194, #195).
 
 ## Firmware 0.2.16 (TestFlight)
