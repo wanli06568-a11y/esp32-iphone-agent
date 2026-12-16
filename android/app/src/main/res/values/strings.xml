@@ -58,7 +58,7 @@
     <string name="need_bluetooth">Manina needs Bluetooth permission to talk to the board.</string>
 
     <string name="disclosure_title">Before you start</string>
-    <string name="disclosure_1">captures the screen you choose to share (one app or the whole screen), only while that task runs;</string>
+    <string name="disclosure_1">captures your whole screen, only while that task runs;</string>
     <string name="disclosure_2">sends those screenshots and your task to Manina\'s AI service (Holomix, Inc.) to decide each step. Screenshots can show messages, names, account details or anything else on your screen. We keep them to run and improve the service; see the privacy policy for how long and how to delete them;</string>
     <string name="disclosure_3">performs each step through your Manina board, like a Bluetooth mouse and keyboard (or, without a board, shows each step for you to do).</string>
     <string name="disclosure_4">The AI can make mistakes. Protected screens that appear black stop the task. You can stop any time with Stop, from the notification, by locking the phone, or by turning off the board.</string>
@@ -114,6 +114,8 @@
     <string name="notif_channel_guide">Next step (without a board)</string>
     <string name="status_board">Stopped: the board disconnected. Check it is on and near the phone, then run the task again.</string>
     <string name="status_capture">Stopped: screen sharing ended (the phone locked, or sharing was stopped).</string>
+    <string name="reshare_title">Screen sharing stopped. The task is waiting.</string>
+    <string name="reshare_detail">The phone locked, or sharing was ended. Tap here and share the entire screen again: the task goes on where it was.</string>
     <string name="task_consent_title">Start this task?</string>
     <string name="task_consent">Screenshots of what you share will be sent to Manina\'s AI service while the task runs, and your board will tap and type. Android will ask you to choose what to share next.</string>
     <string name="task_consent_guide">Screenshots of what you share will be sent to Manina\'s AI service while the task runs. Manina only shows the steps; you tap them. Android will ask you to choose what to share next.</string>

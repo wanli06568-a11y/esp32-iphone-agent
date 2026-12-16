@@ -3,11 +3,13 @@
 // ("Try without a board") only tells the person what to do and waits for Next: no input of any kind.
 package ai.manina.agent.run
 
+import ai.manina.agent.act.appInText
 import ai.manina.agent.act.matchInstalled
 import ai.manina.agent.board.Board
 import ai.manina.agent.board.Coords
 import ai.manina.agent.capture.ScreenCapture
 import ai.manina.agent.capture.Shot
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -27,6 +29,8 @@ interface Phone {
     /** Opens the app with this name; false when no installed app matches. */
     suspend fun open(app: String): Boolean
     fun isInstalled(app: String): Boolean
+    /** The installed app [text] names (a goal), or "". */
+    fun appIn(text: String): String = ""
     /** A planner clock line ("设置闹钟 07:30"): the clock's editor with that time; false when the phone can't. */
     suspend fun setClock(line: ClockLine): Boolean = false
     /** Lets go of everything the board holds (task end, stop, failure). */
@@ -66,6 +70,9 @@ class BoardPhone(
     override suspend fun back() = board.back()
 
     override suspend fun home() {
+        // Manina itself in front (a run's start): start the launcher, no key. Its own text field may have the
+        // keyboard up, and the keyboard can take a key before the system does.
+        if (inFront()) { startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)); return }
         if (board.home()) return
         // The board's keys were all refused: start the launcher ourselves.
         startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME))
@@ -74,6 +81,7 @@ class BoardPhone(
     override suspend fun type(text: String) = board.type(text)
 
     override fun isInstalled(app: String) = matchInstalled(app, apps) != null
+    override fun appIn(text: String) = appInText(text, apps)
 
     override suspend fun open(app: String): Boolean {
         val pkg = matchInstalled(app, apps) ?: return false
@@ -83,6 +91,12 @@ class BoardPhone(
         // scrolled down, "我的设备" wasn't there and the run handed back; Redmi Note 11, Android 12).
         startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK))
         return true
+    }
+
+    private fun inFront(): Boolean {
+        val info = ActivityManager.RunningAppProcessInfo()
+        ActivityManager.getMyMemoryState(info)
+        return info.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
     }
 
     private suspend fun startActivity(intent: Intent) = withContext(Dispatchers.Main) {
@@ -124,6 +138,7 @@ class GuidePhone(
     override suspend fun type(text: String) = ask("type", text)
     override suspend fun open(app: String): Boolean { ask("open", app); return true }
     override fun isInstalled(app: String) = matchInstalled(app, apps) != null
+    override fun appIn(text: String) = appInText(text, apps)
     override suspend fun reset() {}
 }
 
