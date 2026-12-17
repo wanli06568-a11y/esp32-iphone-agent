@@ -105,6 +105,8 @@ class RunLoop(
         val WHY = mapOf(
             "home" to "go to the Home Screen", "wait" to "wait for the phone", "unsure" to "Manina isn't sure about this step",
             "offscreen" to "what Manina wants to tap isn't on the screen", "lost" to "Manina is lost on this screen",
+            "secure" to "this screen is hidden from screen sharing: do this step yourself, then continue",
+            "blurred" to "the phone blurs this screen for screen sharing: turn its screen-sharing protection off in Settings, or do this step yourself, then continue",
         )
     }
 
@@ -181,7 +183,7 @@ class RunLoop(
             recorder?.close()
             throw e
         } catch (e: SecureScreen) {
-            end("secure", "this screen is protected: Manina doesn't capture it")
+            end("secure", if (e.blurred) "the phone blurs this screen for screen sharing" else "this screen is protected: Manina doesn't capture it")
         } catch (e: ApiError) {
             end("error", e.message.orEmpty(), e)
         } catch (e: Exception) {
@@ -195,8 +197,16 @@ class RunLoop(
     /** One step; null when the board dropped and came back (the step is asked again on a fresh frame). */
     internal suspend fun tryStep(n: Int): Boolean? = try {
         step(n)
+    } catch (e: SecureScreen) {
+        // A black frame (a password field, a protected app) or a blurred one (the phone's own screen-sharing
+        // protection): the model can't see it. The person does this step (or turns that protection off) and goes on;
+        // Stop, or no answer, ends the run as before.
+        if (ask(WHY.getValue(if (e.blurred) "blurred" else "secure")) !in setOf("resume", "skip")) throw e
+        history += "The screen was hidden from screen sharing; the user handled it and said to continue."
+        action = null; last = null
+        null
     } catch (e: Exception) {
-        if (e is CancellationException || e is ApiError || e is SecureScreen) throw e
+        if (e is CancellationException || e is ApiError) throw e
         emit(state.copy(help = RECOVER))
         val back = control.recover(e)
         emit(state.copy(help = ""))
@@ -477,7 +487,7 @@ class RunLoop(
             if (next.isNotEmpty()) { plan = next; same = 0; return true }
         }
         when (ask(msg)) {
-            "resume" -> { history += "The user helped with this step and said to continue."; same = 0; return true }
+            "resume" -> { history += "The user helped with this step and said to continue."; same = 0; failedOpens.clear(); return true }
             "skip" -> {
                 history += "The user skipped the step \"$lastStep\"; go on with the rest."
                 if (auto && s != null) planner(s, Ask("replan", plan, historyText(history))).takeIf { it.isNotEmpty() }?.let { plan = it }
@@ -507,6 +517,16 @@ class RunLoop(
             state = state.copy(answer = listOf(res.answer.trim(), listed).filter { it.isNotEmpty() }.joinToString("\n\n"))
             end("done", listed.ifEmpty { "done" }); return false
         }
+        // Manina's own screen in front (it didn't step aside, or a tap brought it back): never tap or type in it. It
+        // gets a moment to step aside, then Home, and the model looks again.
+        if (d.kind in setOf("tap", "type", "swipe", "back") && phone.selfInFront()) {
+            delay(LEAVE_MS)
+            if (phone.selfInFront()) {
+                phone.home(); record(Action("home"))
+                history += "Manina's own screen was in front, so nothing was done on it; went Home. Look at the new screen."
+            }
+            return true
+        }
         val ocrStep = if (ocrRunner != null) OcrStep.parse(text, recorder?.fields.orEmpty()) else null
         if (ocrStep != null) runOcrStep(ocrStep, s, value)?.let { return it }
         // The planner's alarm/timer line: the clock's own editor opens with the time set (ClockLine.start clears the
@@ -525,8 +545,9 @@ class RunLoop(
             }
         }
         val known = { name: String -> phone.isInstalled(name) }
-        // A step "打开X" naming an app we know always goes through Open, whatever op the model picked. Not twice in a row.
-        val stepApp = appFromStep(text, known)
+        // A step "打开X" naming an app we know always goes through Open, whatever op the model picked. Not twice in a
+        // row, and not once opening it failed: then the model's own way there (Home, the icon) goes on.
+        val stepApp = appFromStep(text, known).takeUnless { it.lowercase() in failedOpens }.orEmpty()
         if (stepApp.isNotEmpty() && d.kind != "type" && !(prev == "open" && lastOpen == stepApp)) d = Decision("open")
         if (d.kind == "handback" && d.reason == "unsure") {
             if (stepApp.isNotEmpty()) d = Decision("open") else {
@@ -553,11 +574,13 @@ class RunLoop(
                 record(Action("type", text = v)); runCatching { phone.type(v) }.isSuccess && pasted(v, s)
             } else {
                 record(Action("open", app = v)); lastOpen = v
-                (!launchBlocked && runCatching { phone.open(v) }.getOrDefault(false) && opened(v, s)) ||
-                    runCatching { phone.home() }.isSuccess.also {
-                        // Not installed under that name, or the launch was blocked: go Home and let the next steps find it.
-                        if (it) { record(Action("home")) }
-                    }
+                val launched = runCatching { phone.open(v) }.getOrDefault(false)
+                val shown = launched && opened(v, s)
+                // The same app failing a second time: the person is asked, instead of the run trying it again and again.
+                if (!shown && !failedOpens.add(v.lowercase())) return handBack("$OPEN_HELP ($v)")
+                // A launch the screen didn't show goes on too: opened() told the model, which picks the way there.
+                // Not installed under that name: go Home and let the next steps find it.
+                launched || runCatching { phone.home() }.isSuccess.also { if (it) record(Action("home")) }
             }
             return ok || handBack("${d.kind} \"$v\"")
         }
@@ -573,8 +596,8 @@ class RunLoop(
         return true
     }
 
-    /** The phone refused to start an app from the background: open goes Home and taps the icon instead. */
-    private var launchBlocked = false
+    /** Apps (lowercase) whose open failed this run: a second failure asks the person, and the plan line no longer forces open. */
+    private val failedOpens = mutableSetOf<String>()
 
     /**
      * An open with no app named in its plan line ("tap the icon to open the app"): the app this run opened last, else
@@ -583,31 +606,32 @@ class RunLoop(
     private fun goalApp(): String = lastOpen.ifEmpty { phone.appIn(goal) }
 
     /**
-     * Whether an app launch showed on screen. Some phones drop a launch from the background without an error (the
-     * screen stays as it was): then Home through the board, and every later open taps the icon.
+     * Whether an app launch showed on screen. Some phones drop a launch from the background without an error, and an
+     * app already in front looks the same: the model is told and picks the way on (Home and the icon, or carry on).
      */
     private suspend fun opened(app: String, before: Shot): Boolean {
-        if (phone !is BoardPhone) return true
+        if (!phone.checksLaunch) return true
         delay(OPEN_MS)
         val after = try { phone.shot() } catch (e: CancellationException) { throw e } catch (e: Exception) { return true }
         if (Shot.changed(before.gray, after.gray)) return true
-        launchBlocked = true
-        history += "{\"action\": \"open\", \"app\": ${org.json.JSONObject.quote(app)}} -> nothing opened (this phone blocks app launches from the background); went Home: tap its icon instead of open"
+        history += "{\"action\": \"open\", \"app\": ${org.json.JSONObject.quote(app)}} -> the screen did not change: " +
+            "if $app is not on screen, this phone dropped the launch; go Home, find its icon (swipe up for all apps) and tap it instead of open"
         return false
     }
 
     /**
-     * Text that is not plain ASCII goes in through the clipboard and Ctrl+V. When the screen did not change, paste
-     * once more; still nothing: the person is asked (the text is on the clipboard) instead of the run going on as if
-     * it had been typed.
+     * Whether typed text reached the screen. Keys typed while a field is still taking focus are lost (a browser's
+     * start page moves its search box into the address bar first): when the screen did not change, select the field's
+     * text and type again, then paste it from the clipboard. Still nothing: the person is asked (the text is on the
+     * clipboard) instead of the run going on as if it had been typed.
      */
     private suspend fun pasted(text: String, before: Shot): Boolean {
-        if (phone !is BoardPhone || ai.manina.agent.board.HidCommands.isTypable(text)) return true
-        repeat(2) { attempt ->
+        if (!phone.checksLaunch) return true
+        repeat(3) { attempt ->
             delay(SETTLE_MS)
             val after = try { phone.shot() } catch (e: CancellationException) { throw e } catch (e: Exception) { return true }
             if (Shot.changed(before.gray, after.gray)) return true
-            if (attempt == 0) runCatching { phone.type(text) }
+            if (attempt < 2) runCatching { phone.retype(text, paste = attempt == 1) }
         }
         return false
     }

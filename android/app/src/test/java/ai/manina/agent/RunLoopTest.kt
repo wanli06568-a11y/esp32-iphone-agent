@@ -19,11 +19,11 @@ class RunLoopTest {
     private val n = Shot.THUMB_W * Shot.THUMB_H
 
     /** Each shot gets a different gray level so the screen always "changed". */
-    private inner class FakePhone(var secure: Boolean = false) : Phone {
+    private inner class FakePhone(var secure: Boolean = false, val blurred: Boolean = false) : Phone {
         val did = mutableListOf<String>()
         private var level = 0
         override suspend fun shot(): Shot {
-            if (secure) throw SecureScreen()
+            if (secure) throw SecureScreen(blurred)
             level += 40
             return Shot("img", 540, 960, 1080, 1920, 0, ByteArray(n) { level.toByte() }, ByteArray(0))
         }
@@ -131,6 +131,113 @@ class RunLoopTest {
         val s = RunLoop(brain, FakePhone(), "x").run()
         assertEquals("needs", s.status)
         assertEquals(listOf("plan", "replan", "replan"), brain.asks)
+    }
+
+    /** A phone whose launches the screen never shows (the launch was dropped), as the board's phone checks them. */
+    private inner class DroppedLaunches : Phone by FakePhone() {
+        val did = mutableListOf<String>()
+        override val checksLaunch = true
+        override suspend fun shot() = Shot("img", 540, 960, 1080, 1920, 0, ByteArray(n) { 40 }, ByteArray(0))
+        override suspend fun open(app: String): Boolean { did += "open $app"; return true }
+        override suspend fun home() { did += "home" }
+        override suspend fun tap(s: Shot, x: Double, y: Double, what: String) { did += "tap" }
+    }
+
+    @Test fun anOpenTheScreenDoesNotShowIsToldOnceThenAsked() = runTest {
+        val phone = DroppedLaunches()
+        val histories = mutableListOf<String>()
+        val brain = object : Brain {
+            override suspend fun plan(goal: String, image: String, runId: String, ask: Ask) = ""
+            override suspend fun act(goal: String, image: String, plan: String, history: String, runId: String): ActResult {
+                histories += history
+                return readAct("""{"op":"OPEN","op_prob":0.9,"step":"step 1","step_text":"Open Clock"}""")
+            }
+        }
+        val s = RunLoop(brain, phone, "Open the Clock app", steps = "Open Clock\nTap Alarm").run()
+        // no Home pressed on its own; the model hears why, then the second failed open asks the person
+        assertEquals(listOf("open Clock", "open Clock"), phone.did)
+        assertTrue(histories[1].contains("the screen did not change"))
+        assertEquals("needs", s.status)
+    }
+
+    @Test fun nothingIsTappedOnManinasOwnScreen() = runTest {
+        var front = 2 // Manina stays in front for the first step's two looks, then the launcher is
+        val phone = object : Phone by DroppedLaunches() {
+            val did = mutableListOf<String>()
+            override fun selfInFront() = front-- > 0
+            override suspend fun home() { did += "home" }
+            override suspend fun tap(s: Shot, x: Double, y: Double, what: String) { did += "tap" }
+        }
+        val answers = mutableListOf(
+            """{"op":"TAP","op_prob":0.9,"step":"step 1","step_text":"Tap Alarm","point":{"x":270,"y":480},"present_prob":0.9}""",
+            """{"op":"TAP","op_prob":0.9,"step":"step 1","step_text":"Tap Alarm","point":{"x":270,"y":480},"present_prob":0.9}""",
+            """{"op":"DONE","op_prob":0.9,"step":"done"}""",
+        )
+        val brain = object : Brain {
+            override suspend fun plan(goal: String, image: String, runId: String, ask: Ask) = ""
+            override suspend fun act(goal: String, image: String, plan: String, history: String, runId: String) = readAct(answers.removeAt(0))
+        }
+        RunLoop(brain, phone, "Open the Clock app", steps = "Tap Alarm").run()
+        assertEquals(listOf("home", "tap"), phone.did)
+    }
+
+    @Test fun aFailedOpenNoLongerForcesTheModelsTap() = runTest {
+        val phone = DroppedLaunches()
+        val answers = mutableListOf(
+            """{"op":"OPEN","op_prob":0.9,"step":"step 1","step_text":"Open Clock"}""",
+            """{"op":"TAP","op_prob":0.9,"step":"step 1","step_text":"Open Clock","point":{"x":270,"y":480},"present_prob":0.9}""",
+            """{"op":"DONE","op_prob":0.9,"step":"done"}""",
+        )
+        val brain = object : Brain {
+            override suspend fun plan(goal: String, image: String, runId: String, ask: Ask) = ""
+            override suspend fun act(goal: String, image: String, plan: String, history: String, runId: String) = readAct(answers.removeAt(0))
+        }
+        RunLoop(brain, phone, "Open the Clock app", steps = "Open Clock").run()
+        // the plan line still says "Open Clock", but the model's tap on the icon is what is done
+        assertEquals(listOf("open Clock", "tap"), phone.did)
+    }
+
+    @Test fun aHiddenScreenAsksThePersonAndGoesOn() = runTest {
+        val phone = FakePhone(secure = true)
+        val control = object : RunControl {
+            override suspend fun help(reason: String, takingOver: Boolean): String { phone.secure = false; return "resume" }
+        }
+        val brain = FakeBrain(mutableListOf("""{"op":"DONE","op_prob":0.9,"step":"done"}"""))
+        val s = RunLoop(brain, phone, "x", steps = "a", control = control).run()
+        assertEquals("done", s.status)
+    }
+
+    @Test fun typingThatDidNotLandIsRetypedThenPasted() = runTest {
+        var landed = false
+        val phone = object : Phone by DroppedLaunches() {
+            val did = mutableListOf<String>()
+            override suspend fun shot() = Shot("img", 540, 960, 1080, 1920, 0, ByteArray(n) { if (landed) 90 else 40 }, ByteArray(0))
+            override suspend fun type(text: String) { did += "type $text" }
+            override suspend fun retype(text: String, paste: Boolean) { did += if (paste) "paste $text" else "retype $text"; landed = paste }
+        }
+        val answers = mutableListOf(
+            """{"op":"TYPE","op_prob":0.9,"step":"step 1","step_text":"Type hello","text":"hello"}""",
+            """{"op":"DONE","op_prob":0.9,"step":"done"}""",
+        )
+        val brain = object : Brain {
+            override suspend fun plan(goal: String, image: String, runId: String, ask: Ask) = if (ask.kind == "type") "hello" else "1. Type hello"
+            override suspend fun act(goal: String, image: String, plan: String, history: String, runId: String) = readAct(answers.removeAt(0))
+        }
+        val s = RunLoop(brain, phone, "Type hello in the search box").run()
+        // keys lost while the field took focus: select all and type again, then paste
+        assertEquals(listOf("type hello", "retype hello", "paste hello"), phone.did)
+        assertEquals("done", s.status)
+    }
+
+    @Test fun aBlurredScreenAsksWithItsOwnHint() = runTest {
+        val phone = FakePhone(secure = true, blurred = true)
+        val asked = mutableListOf<String>()
+        val control = object : RunControl {
+            override suspend fun help(reason: String, takingOver: Boolean): String { asked += reason; phone.secure = false; return "resume" }
+        }
+        val brain = FakeBrain(mutableListOf("""{"op":"DONE","op_prob":0.9,"step":"done"}"""))
+        assertEquals("done", RunLoop(brain, phone, "x", steps = "a", control = control).run().status)
+        assertTrue(asked.single().contains("screen-sharing protection off"))
     }
 
     @Test fun secureScreenHandsBack() = runTest {
