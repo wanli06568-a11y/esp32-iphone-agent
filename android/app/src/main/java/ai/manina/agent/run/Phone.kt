@@ -36,6 +36,8 @@ interface Phone {
     /** A point on [s] (upload pixels); [what] is the step's text, for the guide. */
     suspend fun tap(s: Shot, x: Double, y: Double, what: String)
     suspend fun swipe(s: Shot, direction: String)
+    /** Where the board's mouse arrow was left by the last two moves (oldest first); empty without a mouse. */
+    fun arrows(): List<ai.manina.agent.capture.Arrow> = emptyList()
     suspend fun back()
     /** A key the model asked for: only "enter" (submit a search or a form). */
     suspend fun key(name: String) { throw CheckAction("Tap the on-screen button instead of a key.") }
@@ -125,13 +127,23 @@ internal suspend fun goHome(
     launch: suspend () -> Unit,
     /** Android says the Home screen is in front (screen check or usage access); false when it can't say. */
     atHome: () -> Boolean = { false },
+    /** With Manina in front: it went to the background after the key (its own screen animates, so pixels can't say). */
+    left: suspend () -> Boolean = { false },
 ) {
-    if (foreground) return launch()
+    // Manina's own screen in front: the launcher is started (the board's key can't go out while that screen moves, and
+    // Android sends Home only for an Alt+Escape the app in front doesn't use; on our test phone), and checked; a start
+    // the phone dropped (some Android skins can) gets the board's Home key. The model looks at the screen either way.
+    if (foreground) {
+        launch()
+        if (left()) return
+        runCatching { key() }.exceptionOrNull()?.let { if (it is kotlinx.coroutines.CancellationException) throw it }
+        return
+    }
     val sent = key()
     try {
         // Home pressed on the Home screen changes nothing: that is no failed key.
         if (sent && (changed() || atHome())) return
-        if (!allowed()) throw CheckAction("Open the Home screen.")
+        if (!foreground && !allowed()) throw CheckAction("Open the Home screen.")
         launch()
     } catch (e: Exception) {
         if (!sent || e is kotlinx.coroutines.CancellationException) throw e
@@ -230,6 +242,7 @@ class BoardPhone(
         if (x !in 0.0..s.width.toDouble() || y !in 0.0..s.height.toDouble()) throw StaleFrame()
         val at = ai.manina.agent.act.tapAction(x, y, s.width.toDouble(), s.height.toDouble())
         send(s, at.x!! to at.y!!, own = own) {
+            pointed(it, dx / s.frameW, dy / s.frameH)
             it.tap(dx.coerceAtMost(s.frameW - 1.0), dy.coerceAtMost(s.frameH - 1.0), s.frameW, s.frameH, s.rotation)
         }
     }
@@ -238,8 +251,21 @@ class BoardPhone(
         val p = Coords.swipePath(direction) ?: throw IllegalArgumentException("unknown direction $direction")
         val w = (s.frameW - 1).toDouble()
         val h = (s.frameH - 1).toDouble()
-        send(s, (p[0] * 1000).toInt() to (p[1] * 1000).toInt()) { it.swipe(p[0] * w, p[1] * h, p[2] * w, p[3] * h, s.frameW, s.frameH, s.rotation) }
+        send(s, (p[0] * 1000).toInt() to (p[1] * 1000).toInt()) {
+            pointed(it, p[2], p[3])
+            it.swipe(p[0] * w, p[1] * h, p[2] * w, p[3] * h, s.frameW, s.frameH, s.rotation)
+        }
     }
+
+    private var arrowsLeft = listOf<ai.manina.agent.capture.Arrow>()
+
+    /** The mouse arrow ends a move at its target: kept so the next change check leaves it out. */
+    private fun pointed(board: Board, fx: Double, fy: Double) {
+        val scale = (board as? BleBoard)?.mouseScale ?: run { arrowsLeft = emptyList(); return }
+        arrowsLeft = (arrowsLeft + ai.manina.agent.capture.Arrow(fx, fy, scale)).takeLast(2)
+    }
+
+    override fun arrows() = arrowsLeft
 
     override suspend fun back() = send(verified ?: throw StaleFrame()) { it.back() }
 
@@ -262,9 +288,10 @@ class BoardPhone(
                 if (!prior.sameDisplay(now)) throw StaleFrame()
                 Shot.changed(prior.gray, now.gray)
             },
-            allowed = { Miui.backgroundStartAllowed(context) },
+            allowed = { BackgroundStart.allowed(context) },
             launch = { startActivity(launcher) },
             atHome = { homePackage()?.let { it == frontPackage() } == true },
+            left = { delay(600); !inFront() },
         )
     }
 
@@ -281,7 +308,7 @@ class BoardPhone(
         val pkg = resolve(app) ?: return false
         // With the screen check on, the start is tried anyway (Android lets an app whose accessibility service is on
         // start activities from the background) and [shows] says whether it came up.
-        if (!inFront() && !Miui.backgroundStartAllowed(context) && ai.manina.agent.probe.ScreenProbe.source == null) return false
+        if (!inFront() && !BackgroundStart.allowed(context) && ai.manina.agent.probe.ScreenProbe.source == null) return false
         // CLEAR_TASK: the app opens on its first page, as plans assume, not where it was left (Settings came back
         // scrolled down, "我的设备" wasn't there and the run handed back; Redmi Note 11, Android 12).
         // A start Android refuses (no such activity, not exported) tries the app's next launcher entry.
@@ -339,7 +366,7 @@ class BoardPhone(
     }
 
     override suspend fun setClock(line: ClockLine): Boolean {
-        if (!Miui.backgroundStartAllowed(context)) return false
+        if (!BackgroundStart.allowed(context)) return false
         return launchChecked { line.start(context) }
     }
 

@@ -14,6 +14,15 @@ import kotlinx.coroutines.ensureActive
 
 internal class RequestGuard(val phone: Phone) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<RequestGuard>
+
+    /** The step being run, for ModelCalls' log line. */
+    @Volatile var step = 0
+    private val calls = mutableListOf<String>()
+
+    fun called(line: String) = synchronized(calls) { calls += line }
+
+    /** The calls since the last take, for the step that made them. */
+    fun take(): List<String> = synchronized(calls) { calls.toList().also { calls.clear() } }
 }
 
 /** A step not done. [person]: only the person may do it (a password or code, a system prompt, a setting to turn on);
@@ -29,6 +38,20 @@ internal class Delivery(
     private val keyboard: ai.manina.agent.keyboard.ManinaKeyboard? = null,
 ) : Phone by device {
     private data class Pending(val action: Action, val before: Shot, val receipt: Long)
+    /** The action the row at [lastRow] answers. */
+    private var answered: Action? = null
+
+    /**
+     * The run's own answer for [a] once the screen settled (RunLoop: a swipe compared at rest): the row the model reads
+     * says the same. The first frame after a swipe can be on the way back from a list's end, read as "changed".
+     */
+    fun settledAs(a: Action, changed: Boolean) {
+        val mine = answered ?: return
+        answered = null
+        if (mine.action != a.action || mine.direction != a.direction || lastRow !in rows.indices) return
+        val row = historyLine(mine, changed)
+        if (rows[lastRow] != row) rows[lastRow] = row
+    }
     @Volatile private var pending: Pending? = null
     @Volatile private var dispatching = false
 
@@ -96,9 +119,10 @@ internal class Delivery(
                 // changed the screen. Any other new capture is no answer about the action.
                 val turned = p.before.rotation != now.rotation || p.before.frameW != now.frameW || p.before.frameH != now.frameH
                 if (!turned && !p.before.sameDisplay(now) || p.receipt > 0 && now.sequence <= p.receipt) throw StaleFrame()
-                val changed = turned || Shot.changed(p.before.gray, now.gray)
+                val changed = turned || Shot.changed(p.before.gray, now.gray, device.arrows().map { it.cells(now.frameW, now.frameH) })
                 rows += historyLine(p.action, changed)
                 lastRow = rows.lastIndex
+                answered = p.action
                 pending = null
                 if (p.action.drag != null && !changed) throw CheckAction("Check the stroke.")
             }
@@ -190,7 +214,9 @@ internal class Delivery(
         // swallow the paste): with the Manina keyboard off, say where to turn it on rather than only "check the field".
         fun notTyped(): Nothing = if (keyboard?.usable() == true) manual() else throw CheckAction(RunLoop.KEYBOARD_HINT, person = true)
         if (text.isEmpty() || text.length > 500) manual()
-        if (Safety.sensitive(text, context)) throw CheckAction(RunLoop.TYPE_MANUAL, person = true)
+        // A password, a code or digits the task doesn't give: never typed, and the model is told (the person is asked
+        // only when it comes back to the same text, BackToModel.ASK_AFTER).
+        if (Safety.sensitive(text, context)) throw CheckAction(BackToModel.SECRET_TEXT)
         val kb = keyboard?.takeIf { device.checksLaunch && it.usable() }
         if (kb != null && Safety.keyboardText(text, context) && withKeyboard(kb, text)) return
         if (kb == null && !ai.manina.agent.board.HidCommands.isTypable(text) && !context.contains(text) && keyboard?.installed() == false)
@@ -204,7 +230,7 @@ internal class Delivery(
             (ai.manina.agent.board.HidCommands.isTypable(text) || context.contains(text))) {
             val f = FieldCheck.field()
             if (f != null) {
-                if (f.password) throw CheckAction(RunLoop.TYPE_MANUAL, person = true)
+                if (f.password) throw CheckAction(BackToModel.SECRET_FIELD)
                 if (f.text.isNotEmpty()) manual("Check the field.")
                 val checkpoint = ai.manina.agent.board.TextCheckpoint { prefix ->
                     val now = FieldCheck.field()
@@ -227,13 +253,15 @@ internal class Delivery(
             }
         }
         val s = latest ?: manual()
-        val point = focus ?: manual()
-        if (focusFrame?.sameDisplay(s) != true) manual()
+        // No tap from Manina before this TYPE (the field already had focus, its caret blinking): typed only where a
+        // caret shows, never blind.
+        val point = focus
+        if (point != null && focusFrame?.sameDisplay(s) != true) manual()
         if (!Safety.safeQuery(text, context)) manual(BackToModel.TYPE_CHARS)
         if (!ai.manina.agent.board.HidCommands.isTypable(text) && !context.contains(text)) manual()
         // The field: a placeholder we know at the tap (Safety.field), else the caret the tap left, for a field with
         // another placeholder or none, or one that moved when it took focus (a search box opening its own page)
-        var field = hint ?: Safety.field(s, words(s), point)
+        var field = hint ?: point?.let { Safety.field(s, words(s), it) }
         /** The empty field taking focus: its caret blinking; null when no caret showed. */
         suspend fun focused(start: Shot): Shot? {
             val lines = words(start)
@@ -259,10 +287,10 @@ internal class Delivery(
         }
         // No caret showed (a field whose hint keeps changing, a caret Android draws thin or not at all): the text is
         // typed where the tap put the focus, as iOS does, unless the screen has a password or code on it, and read back.
-        val check = focused(s) ?: device.shot().also { now ->
+        val check = focused(s) ?: if (point == null) manual() else device.shot().also { now ->
             if (!s.sameDisplay(now) || device.selfInFront()) manual()
             if (Safety.overlay(words(now))) throw CheckAction("Handle the system prompt before continuing.", person = true)
-            if (words(now).any { Safety.secretWords(it.text) }) throw CheckAction(RunLoop.TYPE_MANUAL, person = true)
+            if (words(now).any { Safety.secretWords(it.text) }) throw CheckAction(BackToModel.SECRET_FIELD)
             field = null
         }
         val target = field
