@@ -111,6 +111,15 @@ class RunLoop(
         /** Home at the start, tried again while Manina's own screen still moves: 6 tries, 400 ms apart, ~5 s in all. */
         const val START_TRIES = 6
         const val START_RETRY_MS = 400L
+        /**
+         * The longest a run asks the model again after a call timed out or the connection dropped: 5 minutes, about half
+         * of a model outage seen on our test phone (9 min). Waits 2, 4, 8 s, then every 15 s. The person can stop it.
+         */
+        const val MODEL_WAIT_MS = 300_000L
+        val MODEL_RETRY_MS = listOf(2_000L, 4_000L, 8_000L)
+        const val MODEL_RETRY_EVERY_MS = 15_000L
+        /** No answer: the call timed out or never reached the server. Anything the server said is final. */
+        fun noAnswer(e: ApiError) = e.status == 0 && (e.kind == "offline" || (e.kind == "unavailable" && e.code == "timeout"))
         /** The board can't type this text and the Manina keyboard is off: where to turn it on (shown localized). */
         const val KEYBOARD_HINT = "Turn on Settings › Keyboard to type this text."
         /** A typing step that couldn't be confirmed in the field: the person enters the text. */
@@ -169,7 +178,10 @@ class RunLoop(
     // Guards.kt: the moves sent (each judged on the next screen), whether the last one changed it, the screen's text.
     private val moves = mutableListOf<Action>()
     private var moveChanged = true
+    /** The app the plan's last line opens was just opened: the next step plans afresh (planEndsWithOpen). */
+    private var planOut = false
     private var pingHeldAt: Int? = null
+    private var cycleHeldAt: Int? = null
     private val noProgress = NoProgress()
     private var noProgressTold = false
     private var seenLines = emptyList<String>()
@@ -180,6 +192,29 @@ class RunLoop(
     private fun actPlan() = if (recorder?.on == true) Record.forActor(plan) else plan
 
     private fun emit(s: RunState) { state = s; update(s) }
+
+    /** [call] asked again while the model doesn't answer ([noAnswer]), for up to [MODEL_WAIT_MS]; then its error. */
+    private suspend fun <T> patient(what: String, call: suspend () -> T): T {
+        var waited = 0L
+        var tries = 0
+        while (true) {
+            val t0 = System.currentTimeMillis()
+            try {
+                return call().also { if (state.waitingSince != 0L) emit(state.copy(waitingSince = 0)) }
+            } catch (e: ApiError) {
+                waited += System.currentTimeMillis() - t0
+                val pause = MODEL_RETRY_MS.getOrElse(tries++) { MODEL_RETRY_EVERY_MS }
+                if (!noAnswer(e) || waited + pause > MODEL_WAIT_MS) {
+                    if (state.waitingSince != 0L) emit(state.copy(waitingSince = 0))
+                    throw e
+                }
+                if (state.waitingSince == 0L) emit(state.copy(waitingSince = System.currentTimeMillis()))
+                android.util.Log.w("Manina", "$what: no answer (${e.message}), asking again in ${pause / 1000} s (${waited / 1000} s so far)")
+                delay(pause)
+                waited += pause
+            }
+        }
+    }
     internal fun end(status: String, message: String, error: ApiError? = null, fault: String = "") =
         emit(state.copy(status = status, message = message, error = error, fault = fault, plan = plan))
 
@@ -437,7 +472,7 @@ class RunLoop(
             emit(state.copy(help = reason, takingOver = takingOver))
             val answer = clock.waiting { control.help(reason, takingOver) }
             emit(state.copy(help = "", takingOver = false))
-            moves.clear(); pingHeldAt = null; noProgress.reset(); noProgressTold = false; moveChanged = true // the person may have changed the screen
+            moves.clear(); pingHeldAt = null; cycleHeldAt = null; noProgress.reset(); noProgressTold = false; moveChanged = true // the person may have changed the screen
             if (answer != "takeover") return answer
             runCatching { phone.reset() }
             takingOver = true
@@ -460,7 +495,7 @@ class RunLoop(
         if (!auto && !always) return ""
         return try {
             phone.checkReady()
-            clock.model { brain.plan(planGoal(), s.base64, state.id, ask) }
+            clock.model { patient("planner ${ask.kind}") { brain.plan(planGoal(), s.base64, state.id, ask) } }
         } catch (e: ApiError) {
             android.util.Log.w("Manina", "planner ${ask.kind}: ${e.status} ${e.kind} ${e.code} ${e.detail.take(200)}") // else an empty plan says nothing
             // Out for today, or no balance for the planner: carry on with what we have, ask no more this run.
@@ -540,7 +575,7 @@ class RunLoop(
     private suspend fun askModel(s: Shot) = clock.model {
         currentCoroutineContext().ensureActive()
         phone.checkReady()
-        brain.act(goalText(), s.base64, actPlan(), historyText(history), state.id).also {
+        patient("act") { brain.act(goalText(), s.base64, actPlan(), historyText(history), state.id) }.also {
             if (it.op == "MANUAL") throw CheckAction("Perform this step yourself.", person = true) // the model's own ask
         }
     }
@@ -580,6 +615,11 @@ class RunLoop(
             firstPlan = planner(s, Ask("plan"))
             plan = firstPlan.ifEmpty { formatPlan(listOf(goal)) } // no planner: the goal is the one step
             emit(state.copy(plan = plan))
+        } else if (planOut) {
+            // The plan ended with opening the app: a fresh plan from the app's screen, else the model goes on with no
+            // line left. No planner (or it failed): the plan stays as it is.
+            planOut = false
+            planner(s, Ask("replan", plan, historyText(history))).takeIf { it.isNotEmpty() }?.let { plan = it; emit(state.copy(plan = plan)) }
         }
         recorder?.let { it.plan(plan); it.offer(s) }
         val res = askModel(s)
@@ -596,7 +636,7 @@ class RunLoop(
         if (res.op in KEPT) return keep(n, res)
         var d = decide(res, AUTO_MIN_OP_PROB)
         var why = guard(d, s)
-        if (why == PingPong.STUCK) return handBack(why)
+        if (why == PingPong.STUCK || why == TapCycle.STUCK) return handBack(why)
         for (round in 0 until 2) { // held back: the model is asked again on this screen, a repeat once more plainly
             if (why == null) break
             blocked(why)
@@ -664,14 +704,20 @@ class RunLoop(
         else -> null
     }
 
-    /** Why [d] isn't sent as it is (Guards.kt), or null; [PingPong.STUCK]: asking the model again won't help. */
+    /** Why [d] isn't sent as it is (Guards.kt), or null; [PingPong.STUCK], [TapCycle.STUCK]: asking the model again won't help. */
     private fun guard(d: Decision, s: Shot): String? {
         val c = candidate(d, s) ?: return null
         if (RepeatGuard.repeated(c, moves.lastOrNull(), moveChanged)) return RepeatGuard.reason(c.action)
-        if (!PingPong.repeated(moves, c, pingHeldAt)) return null
-        if (PingPong.again(moves, c, pingHeldAt)) return PingPong.STUCK
-        pingHeldAt = moves.size
-        return PingPong.REASON
+        if (PingPong.repeated(moves, c, pingHeldAt)) {
+            if (PingPong.again(moves, c, pingHeldAt)) return PingPong.STUCK
+            pingHeldAt = moves.size
+            return PingPong.REASON
+        }
+        val rounds = TapCycle.rounds(goal)
+        if (!TapCycle.repeated(moves, c, cycleHeldAt, rounds)) return null
+        if (TapCycle.again(moves, c, cycleHeldAt, rounds)) return TapCycle.STUCK
+        cycleHeldAt = moves.size
+        return TapCycle.REASON
     }
 
     /** The screen's text when the run reads text (OCR), else none: for RateLimit and Feed. */
@@ -853,6 +899,7 @@ class RunLoop(
             if (!replayOpen(v, s, stayed)) return openFailed(v, value)
             value(v)
             record(Action("open", app = v))
+            if (ai.manina.agent.act.planEndsWithOpen(plan, v, phone::appKey) && !ai.manina.agent.act.planOnlyOpens(goal)) planOut = true
             if (stayed?.get(0) == true) return checkOpened(v, res, s, value)
             return true
         }
