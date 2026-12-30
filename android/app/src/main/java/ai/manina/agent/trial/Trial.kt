@@ -40,7 +40,11 @@ class Trial(private val store: SecureStore, attestor: Attestor?, private val sco
     /** Has a device token: Manina AI Free runs on the gateway, no sign-in needed. */
     val enrolled: StateFlow<Boolean> = _enrolled
 
-    private class Lease(val id: String, val token: String, val run: String, val generation: Int?)
+    private class Lease(val id: String, val token: String, val run: String, val generation: Int?) {
+        val held = HeldLease(id, token, android.os.Process.myPid(), System.currentTimeMillis(), run = run, generation = generation)
+        var savedEnd: String? = null
+    }
+    private val leaseLock = Any()
     @Volatile private var lease: Lease? = null
     @Volatile private var lost: ApiError? = null
     private var keepAlive: Job? = null
@@ -61,9 +65,13 @@ class Trial(private val store: SecureStore, attestor: Attestor?, private val sco
 
     /** At launch: give back a lease the previous process still held, then enroll in the background ([enroll]: the
      *  person accepted the disclosure; nothing is sent before). [lastExit]: how that process ended (App.lastExit). */
-    fun attach(enroll: Boolean, lastExit: () -> String? = { null }) {
+    fun attach(enroll: Boolean, lastExit: (Int, Long) -> String?, resume: String? = null) {
         if (!available) return
-        scope.launch { releaseLeftover(lastExit()); if (enroll) ensure() }
+        val held = HeldLease.decode(store.secret(LEFTOVER))
+        scope.launch {
+            if (held != null && (resume == null || !held.resumable(resume))) releaseLeftover(held, lastExit)
+            if (enroll) ensure()
+        }
     }
 
     private fun deviceHeaders(token: String) = buildMap {
@@ -98,9 +106,11 @@ class Trial(private val store: SecureStore, attestor: Attestor?, private val sco
             if (reply.status in 200..299) {
                 val j = JSONObject(reply.body)
                 val l = Lease(j.getString("lease_id"), j.getString("lease_token"), run, if (j.has("generation")) j.optInt("generation") else null)
-                lease = l; lost = null
-                store.putSecret(LEFTOVER, l.id + "\n" + l.token)
-                store.put(LEFTOVER_STEPS, null)
+                synchronized(leaseLock) {
+                    lease = l; lost = null
+                    store.put(LEFTOVER_STEPS, null)
+                    store.commitSecret(LEFTOVER, l.held.encode())
+                }
                 startKeepAlive(l, token)
                 return
             }
@@ -119,6 +129,28 @@ class Trial(private val store: SecureStore, attestor: Attestor?, private val sco
             if (refusal.code == TrialWire.PLATFORM_OFF) { enroller.switchedOff(); _enrolled.value = false }
             throw refusal
         }
+    }
+
+    /** Reuse only an active lease. No new claim, queue entry or fallback when this check fails. */
+    internal suspend fun resume(run: String) {
+        val held = HeldLease.decode(store.secret(LEFTOVER))?.takeIf { it.resumable(run) } ?: throw unavailable()
+        val generation = held.generation ?: throw unavailable()
+        val token = enroller.token ?: throw unavailable()
+        val body = JSONObject().put("generation", generation).toString()
+        val headers = deviceHeaders(token) + mapOf("X-Lease-Token" to held.token, "Content-Type" to "application/json")
+        val result = try {
+            http.send("POST", "/trial/leases/${held.id}/action", headers, body)
+        } catch (_: IOException) { throw ApiError(0, "offline", "network") }
+        if (result.status !in 200..299) throw TrialWire.refusal(result.status, result.body)
+        if (!held.permits(run, JSONObject(result.body))) throw unavailable()
+        val active = Lease(held.id, held.token, run, generation)
+        synchronized(leaseLock) {
+            check(lease == null)
+            store.commitSecret(LEFTOVER, active.held.encode())
+            lease = active
+            lost = null
+        }
+        startKeepAlive(active, token)
     }
 
     /** Every 10 s off the run's thread; the server ending the lease (lease_*, admin_paused) ends the run's next call. */
@@ -157,13 +189,30 @@ class Trial(private val store: SecureStore, attestor: Attestor?, private val sco
         if (lease != null && lost == null) lost = error
     }
 
+    /** Save the outcome before board cleanup or a delayed DELETE can be interrupted. */
+    fun finishing(state: ai.manina.agent.run.RunState) {
+        val l = lease ?: return
+        saveEnd(l, TrialWire.runEnd(state.status, state.steps.size, BuildConfig.VERSION_NAME, state.message,
+            state.fault, state.error?.kind))
+    }
+
+    private fun saveEnd(l: Lease, end: JSONObject) = synchronized(leaseLock) {
+        val encoded = end.toString()
+        if (lease === l && l.savedEnd != encoded &&
+            runCatching { store.commitSecret(LEFTOVER, l.held.encode(encoded)) }.getOrDefault(false)) {
+            l.savedEnd = encoded
+        }
+    }
+
     /** After the run: gives the lease back with why the run ended ([status]: RunState.status), in the app's scope. */
     fun end(status: String?, steps: Int = 0, message: String? = null, fault: String = "", apiKind: String? = null) {
         keepAlive?.cancel(); keepAlive = null
         val l = lease ?: return
+        val result = TrialWire.runEnd(status, steps, BuildConfig.VERSION_NAME, message, fault, apiKind)
+        saveEnd(l, result)
         lease = null
         val token = enroller.token ?: return // refused: it idles out on the server
-        val body = JSONObject().put("run_end", TrialWire.runEnd(status, steps, BuildConfig.VERSION_NAME, message, fault, apiKind)).toString()
+        val body = JSONObject().put("run_end", result).toString()
         scope.launch { release(l.id, l.token, token, body) }
     }
 
@@ -178,7 +227,9 @@ class Trial(private val store: SecureStore, attestor: Attestor?, private val sco
                 if (attempt == 0) delay(1_000)
             }
         }
-        if (store.secret(LEFTOVER)?.startsWith(id) == true) store.putSecret(LEFTOVER, null)
+        synchronized(leaseLock) {
+            if (HeldLease.decode(store.secret(LEFTOVER))?.id == id) store.commitSecret(LEFTOVER, null)
+        }
     }
 
     /** The steps of the run holding the lease so far, kept for [releaseLeftover] should this process end mid-run. */
@@ -186,13 +237,31 @@ class Trial(private val store: SecureStore, attestor: Attestor?, private val sco
         if (lease != null) store.put(LEFTOVER_STEPS, steps.toString())
     }
 
-    /** [exit]: how the previous process ended ([TrialWire.exitKind]), read once at launch. */
-    private suspend fun releaseLeftover(exit: String?) {
-        val (id, leaseToken) = store.secret(LEFTOVER)?.split("\n")?.takeIf { it.size == 2 } ?: return
-        if (lease != null) return
-        val token = enroller.token ?: return store.putSecret(LEFTOVER, null)
-        val steps = store.get(LEFTOVER_STEPS)?.toIntOrNull() ?: 0
-        release(id, leaseToken, token, JSONObject().put("run_end", TrialWire.restartEnd(exit, steps, BuildConfig.VERSION_NAME)).toString())
+    /** Declining a restart settles the original lease even when no new model call was made. */
+    fun abandon(state: ai.manina.agent.run.RunState) {
+        if (lease != null) return // A successful restore is settled by TaskService.
+        val held = HeldLease.decode(store.secret(LEFTOVER))?.takeIf { it.resumable(state.id) } ?: return
+        val token = enroller.token ?: return
+        val end = TrialWire.runEnd(state.status, state.steps.size, BuildConfig.VERSION_NAME, state.message,
+            state.fault, state.error?.kind)
+        store.commitSecret(LEFTOVER, held.encode(end.toString()))
+        scope.launch { release(held.id, held.token, token, JSONObject().put("run_end", end).toString()) }
+    }
+
+    fun alreadyEnded(run: String): Boolean {
+        val held = HeldLease.decode(store.secret(LEFTOVER)) ?: return false
+        return held.run == run && !held.resumable(run)
+    }
+
+    private suspend fun releaseLeftover(expected: HeldLease, lastExit: (Int, Long) -> String?) {
+        val (held, token, steps) = synchronized(leaseLock) {
+            if (lease != null) return
+            val item = HeldLease.decode(store.secret(LEFTOVER))?.takeIf { it.id == expected.id } ?: return
+            val device = enroller.token ?: run { store.commitSecret(LEFTOVER, null); return }
+            Triple(item, device, store.get(LEFTOVER_STEPS)?.toIntOrNull() ?: 0)
+        }
+        val end = held.outcome(steps, BuildConfig.VERSION_NAME, lastExit)
+        release(held.id, held.token, token, JSONObject().put("run_end", end).toString())
     }
 
     // ---- Optimize with AI: a job on the gateway (iOS Trial.optimize), off until the gateway turns it on
